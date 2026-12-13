@@ -1,0 +1,58 @@
+{
+  "name": "local-mcp-gemini",
+  "version": "1.0.0",
+  "description": "High-performance local MCP server built from scratch for Gemini Web, Claude.ai, ChatGPT, and local AI clients — ripgrep search, fast Windows shell pool, native cross-agent memory reader, and zero-Express HTTP transport.",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/tam1012/local-mcp-gemini.git"
+  },
+  "homepage": "https://github.com/tam1012/local-mcp-gemini#readme",
+  "bugs": {
+    "url": "https://github.com/tam1012/local-mcp-gemini/issues"
+  },
+  "keywords": [
+    "mcp",
+    "model-context-protocol",
+    "gemini",
+    "claude",
+    "chatgpt",
+    "ripgrep",
+    "filesystem",
+    "windows",
+    "tailscale"
+  ],
+  "type": "module",
+  "bin": {
+    "local-mcp-gemini": "./dist/cli.js"
+  },
+  "exports": {
+    ".": "./dist/mcp-server.js"
+  },
+  "engines": {
+    "node": ">=20.12.0"
+  },
+  "scripts": {
+    "build": "tsc",
+    "typecheck": "tsc --noEmit",
+    "dev": "tsx watch src/cli.ts",
+    "start": "node dist/cli.js --http",
+    "start:stdio": "node dist/cli.js --stdio",
+    "start:bg": "node scripts/control.mjs start-server",
+    "stop": "node scripts/control.mjs stop-server",
+    "status": "node scripts/control.mjs status",
+    "logs": "node scripts/control.mjs logs",
+    "test": "npm run build && vitest run"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.27.1",
+    "@vscode/ripgrep": "^1.18.0",
+    "zod": "^4.3.6"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "tsx": "^4.19.0",
+    "typescript": "^5.8.0",
+    "vitest": "^3.2.0"
+  }
+}
