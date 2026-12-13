@@ -12,7 +12,7 @@ Máy chủ **Model Context Protocol (MCP)** hiệu năng cao viết thuần Type
 |---|---|
 | **Tìm kiếm Ripgrep native** | Tích hợp sẵn `@vscode/ripgrep` (Rust đa luồng), tự bỏ qua `node_modules`, `.git`, `dist`, `target`, `build` và lọc chặt danh sách chặn. |
 | **PowerShell giữ sẵn thân thiện diệt virus (Windows)** | Dùng tiến trình `powershell.exe -NoLogo -NoProfile -Command -` sạch (không dùng `-EncodedCommand` hay mã hóa base64 lồng nhau nên không bị Kaspersky/AV nhận nhầm), giảm độ trễ mỗi lệnh từ ~330 ms xuống ~30 ms. |
-| **HTTP thuần `node:http` (không qua Express)** | Xác thực mật khẩu theo thời gian hằng (`timingSafeEqual`) trước khi đọc body, mặc định trả JSON gọn (`MCP_JSON_RESPONSE=true`) và nén `gzip` tự động để tối ưu qua đường hầm Internet. |
+| **HTTP thuần `node:http` & Stateless (không qua Express)** | Xác thực mật khẩu theo thời gian hằng (`timingSafeEqual`) trước khi đọc body, mặc định chạy chế độ **stateless + JSON gọn** (`MCP_STATELESS=true`) nên khởi động lại server giữa chừng hoặc gọi song song nhiều tool từ cloud không bao giờ bị lỗi `404` mất phiên, kèm tự nén `gzip`. |
 | **Thao tác gộp giảm vòng gọi mạng** | `project_overview` nắm trọn 1 dự án (cây thư mục + tài liệu + Git + memory) trong 1 lượt; `read_files` đọc song song 20 file; `edit_file` sửa nhiều đoạn nguyên tử trong 1 lượt. |
 | **Tự sao lưu & Hoàn tác (`undo_edit`)** | Trước mỗi lần `write_file`, `edit_file` hoặc xóa file, server tự cất bản gốc (lưu 50 bản gần nhất ngoài thư mục Git), giúp hoàn tác trong 1 giây nếu AI sửa nhầm. |
 | **Xem Git chỉ-đọc (`git_inspect`)** | Xem `status`, `diff`, `log`, `branch`, `show` gắn nhãn chỉ-đọc (`readOnlyHint: true`), tự ẩn `.env` và không làm phiền xác nhận như chạy lệnh shell. |

@@ -180,6 +180,24 @@ export function startHttpServer(runtime: HttpRuntime): Promise<Server> {
           return;
         }
 
+        // Stateless Streamable HTTP mode: no in-memory session table, immune to server restarts
+        // and concurrent multi-worker cloud requests (never returns 404 on stale mcp-session-id).
+        if (config.stateless) {
+          const mcp = createMcpServer();
+          const transport = new StreamableHTTPServerTransport({
+            sessionIdGenerator: undefined,
+            enableJsonResponse: config.jsonResponse,
+          });
+          try {
+            await mcp.connect(transport);
+            await transport.handleRequest(req, res, body);
+          } finally {
+            await transport.close().catch(() => {});
+            await mcp.close().catch(() => {});
+          }
+          return;
+        }
+
         const sid = req.headers['mcp-session-id'] as string | undefined;
         if (sid) {
           const rec = sessions.get(sid);
@@ -228,6 +246,21 @@ export function startHttpServer(runtime: HttpRuntime): Promise<Server> {
 
       // Streamable HTTP GET (/mcp, /)
       if (method === 'GET' && (pathname === '/mcp' || pathname === '/')) {
+        if (config.stateless) {
+          if (String(req.headers.accept ?? '').includes('text/event-stream')) {
+            res.writeHead(405, { Allow: 'POST, DELETE', 'content-type': 'application/json; charset=utf-8' });
+            res.end(JSON.stringify({ error: 'Method Not Allowed in stateless mode' }));
+            return;
+          }
+          sendJson(req, res, 200, {
+            status: 'ok',
+            server: SERVER_NAME,
+            version: SERVER_VERSION,
+            mode: 'stateless',
+            endpoints: { mcp: '/mcp', sse: '/sse', health: '/health' },
+          });
+          return;
+        }
         const sid = req.headers['mcp-session-id'] as string | undefined;
         if (sid) {
           const rec = sessions.get(sid);
@@ -244,6 +277,7 @@ export function startHttpServer(runtime: HttpRuntime): Promise<Server> {
           status: 'ok',
           server: SERVER_NAME,
           version: SERVER_VERSION,
+          mode: 'stateful',
           endpoints: { mcp: '/mcp', sse: '/sse', health: '/health' },
         });
         return;
@@ -251,6 +285,10 @@ export function startHttpServer(runtime: HttpRuntime): Promise<Server> {
 
       // Session termination DELETE
       if (method === 'DELETE' && (pathname === '/mcp' || pathname === '/' || pathname === '/sse')) {
+        if (config.stateless) {
+          sendJson(req, res, 200, { status: 'closed', mode: 'stateless' });
+          return;
+        }
         const sid = req.headers['mcp-session-id'] as string | undefined;
         const rec = sid ? sessions.get(sid) : undefined;
         if (rec && sid) {
@@ -284,7 +322,9 @@ export function startHttpServer(runtime: HttpRuntime): Promise<Server> {
       const port = (server.address() as AddressInfo).port;
       console.error(`[${SERVER_NAME} v${SERVER_VERSION}] listening on http://${config.host}:${port}/mcp`);
       console.error(`  roots: ${config.allowedRoots.join(', ')}`);
-      console.error(`  auth: ${auth.enabled ? 'enabled' : 'disabled'} | shell: ${config.enableShell} (pool=${config.shellPoolSize}) | memory: ${config.enableAgentMemory} | json: ${config.jsonResponse}`);
+      console.error(
+        `  auth: ${auth.enabled ? 'enabled' : 'disabled'} | shell: ${config.enableShell} (pool=${config.shellPoolSize}) | memory: ${config.enableAgentMemory} | json: ${config.jsonResponse} | stateless: ${config.stateless}`
+      );
       console.error(`MCP_HTTP_LISTENING port=${port}`);
       resolve(server);
     });

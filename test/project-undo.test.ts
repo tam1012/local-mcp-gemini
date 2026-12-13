@@ -55,6 +55,7 @@ beforeAll(async () => {
     commandTimeoutMs: 15_000,
     maxOutputBytes: 65_536,
     jsonResponse: true,
+    stateless: true,
     sessionIdleTimeoutMs: 60_000,
     logRequests: false,
   };
@@ -87,13 +88,13 @@ describe('v1.1 tools: project_overview, git_inspect, undo_edit', () => {
         params: { protocolVersion: '2025-03-26', capabilities: {}, clientInfo: { name: 'v11-test', version: '1' } },
       }),
     });
-    const sid = init.headers.get('mcp-session-id')!;
+    const sid = init.headers.get('mcp-session-id');
 
     let seq = 2;
     const call = async (name: string, args: unknown) => {
       const r = await fetch(mcpUrl, {
         method: 'POST',
-        headers: { ...headers, 'mcp-session-id': sid },
+        headers: sid ? { ...headers, 'mcp-session-id': sid } : headers,
         body: JSON.stringify({ jsonrpc: '2.0', id: seq++, method: 'tools/call', params: { name, arguments: args } }),
       });
       return (await r.json()) as any;
@@ -170,10 +171,17 @@ describe('v1.1 tools: project_overview, git_inspect, undo_edit', () => {
     expect(undoNew.result.isError).toBeFalsy();
     expect(existsSync(path.join(repoDir, 'temp-new.txt'))).toBe(false);
 
-    // List backups
-    const listed = await call('undo_edit', { action: 'list', limit: 10 });
-    expect(JSON.parse(listed.result.content[0].text).count).toBeGreaterThanOrEqual(3);
+    // List backups and verify missing snapshot file does NOT add a spurious restore entry
+    const listedBefore = JSON.parse((await call('undo_edit', { action: 'list', limit: 50 })).result.content[0].text);
+    expect(listedBefore.count).toBeGreaterThanOrEqual(3);
+    const missingSnapBak = path.join(undoDir, `${editInfo.backupId}.bak`);
+    rmSync(missingSnapBak, { force: true });
+    const missingRestore = await call('undo_edit', { action: 'restore', id: editInfo.backupId });
+    expect(missingRestore.result.isError).toBe(true);
+    expect(missingRestore.result.content[0].text).toContain('NOT_FOUND');
+    const listedAfter = JSON.parse((await call('undo_edit', { action: 'list', limit: 50 })).result.content[0].text);
+    expect(listedAfter.count).toBe(listedBefore.count);
 
-    await fetch(mcpUrl, { method: 'DELETE', headers: { 'mcp-session-id': sid } });
+    await fetch(mcpUrl, { method: 'DELETE', headers: sid ? { 'mcp-session-id': sid } : {} });
   });
 });

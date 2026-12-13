@@ -2,6 +2,7 @@ import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { buildConfig, parseCli } from '../src/config.js';
 import { AppError, assertSafeEnvName, createAuthChecker, PathGuard } from '../src/security.js';
 
 let tmp: string;
@@ -70,5 +71,24 @@ describe('createAuthChecker', () => {
     expect(auth.verify(undefined, 'wrong')).toBe('invalid');
     expect(auth.verify('Bearer bearer-secret-123', null)).toBe('ok');
     expect(auth.verify(undefined, 'url-secret-456')).toBe('ok');
+  });
+});
+
+describe('buildConfig secure defaults', () => {
+  it('defaults shell to false in HTTP mode and true in stdio mode, and stateless to true', () => {
+    const httpDef = buildConfig(parseCli(['--http']), {});
+    expect(httpDef.enableShell).toBe(false);
+    expect(httpDef.stateless).toBe(true);
+    expect(httpDef.blockSecretFiles).toBe(true);
+
+    const stdioDef = buildConfig(parseCli(['--stdio']), {});
+    expect(stdioDef.enableShell).toBe(true);
+
+    const httpOptIn = buildConfig(parseCli(['--http', '--enable-shell', '--stateful']), {});
+    expect(httpOptIn.enableShell).toBe(true);
+    expect(httpOptIn.stateless).toBe(false);
+
+    const httpEnvOptIn = buildConfig(parseCli(['--http']), { MCP_ENABLE_SHELL: 'true' });
+    expect(httpEnvOptIn.enableShell).toBe(true);
   });
 });

@@ -35,6 +35,7 @@ beforeAll(async () => {
     commandTimeoutMs: 15_000,
     maxOutputBytes: 65_536,
     jsonResponse: true,
+    stateless: false,
     sessionIdleTimeoutMs: 60_000,
     logRequests: false,
   };
@@ -121,5 +122,51 @@ describe('HTTP MCP server end-to-end', () => {
     // Close session
     const del = await fetch(mcpUrl, { method: 'DELETE', headers: { 'mcp-session-id': sid } });
     expect(del.status).toBe(200);
+  });
+
+  it('handles stateless Streamable HTTP without 404 on stale session IDs', async () => {
+    const statelessConfig: AppConfig = {
+      transport: 'http',
+      host: '127.0.0.1',
+      port: 0,
+      urlApiKey: URL_KEY,
+      noAuth: false,
+      allowedRoots: [root],
+      deniedPaths: [path.join(root, '.env')],
+      enableShell: false,
+      enableScreenshot: false,
+      enableAgentMemory: false,
+      blockSecretFiles: true,
+      shellPoolSize: 0,
+      commandTimeoutMs: 10_000,
+      maxOutputBytes: 65_536,
+      jsonResponse: true,
+      stateless: true,
+      sessionIdleTimeoutMs: 60_000,
+      logRequests: false,
+    };
+    const bundle = createServerBundle(statelessConfig, path.join(root, '.test-undo-stateless'));
+    const srv = await startHttpServer({ config: statelessConfig, createMcpServer: bundle.createMcpServer });
+    const port = (srv.address() as AddressInfo).port;
+    const url = `http://127.0.0.1:${port}/mcp?key=${URL_KEY}`;
+    const headers = { 'content-type': 'application/json', accept: 'application/json, text/event-stream' };
+    try {
+      // Simulate a cloud worker sending a stale mcp-session-id after a server restart
+      const r1 = await fetch(url, {
+        method: 'POST',
+        headers: { ...headers, 'mcp-session-id': 'stale-session-from-before-restart' },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'read_file', arguments: { path: 'b.txt' } } }),
+      });
+      expect(r1.status).toBe(200);
+      const j1 = (await r1.json()) as any;
+      expect(j1.result.content[0].text).toContain('hello beta');
+
+      // DELETE in stateless mode also returns 200 instead of 404
+      const rDel = await fetch(url, { method: 'DELETE', headers: { 'mcp-session-id': 'stale-session-from-before-restart' } });
+      expect(rDel.status).toBe(200);
+    } finally {
+      bundle.dispose();
+      await new Promise<void>((r) => srv.close(() => r()));
+    }
   });
 });

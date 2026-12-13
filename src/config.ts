@@ -21,12 +21,13 @@ export interface AppConfig {
   commandTimeoutMs: number;
   maxOutputBytes: number;
   jsonResponse: boolean;
+  stateless: boolean;
   sessionIdleTimeoutMs: number;
   logRequests: boolean;
 }
 
 export const SERVER_NAME = 'local-mcp-gemini';
-export const SERVER_VERSION = '1.1.1';
+export const SERVER_VERSION = '1.1.2';
 
 export const HELP_TEXT = `local-mcp-gemini v${SERVER_VERSION} — Fast local MCP server
 
@@ -42,12 +43,14 @@ Options:
   --no-auth                      Disable auth (testing only)
   --root <dir>                   Allowed root directory (repeatable)
   --deny <path>                  Denied path (repeatable)
+  --enable-shell                 Enable run_command (default: true for stdio, false for http)
   --disable-shell                Disable run_command
   --disable-screenshot           Disable screenshot
   --enable-agent-memory          Enable read-only cross-agent memory tool
   --shell-pool <n>               Persistent PowerShell workers on Windows (default: 1, 0=off)
   --json-response                Return compact JSON instead of SSE (default: true)
   --sse-response                 Use SSE framing for Streamable HTTP POST responses
+  --stateless / --stateful       Stateless HTTP (default: true when JSON response is on)
   --env-file <path>              Load environment variables from file
   -h, --help                     Show help
   -v, --version                  Show version
@@ -101,12 +104,15 @@ export interface ParsedCli {
   noAuth?: boolean;
   roots: string[];
   denies: string[];
+  enableShell?: boolean;
   disableShell?: boolean;
   disableScreenshot?: boolean;
   enableAgentMemory?: boolean;
   shellPool?: string;
   jsonResponse?: boolean;
   sseResponse?: boolean;
+  stateless?: boolean;
+  stateful?: boolean;
 }
 
 export function parseCli(argv: string[]): ParsedCli {
@@ -127,12 +133,15 @@ export function parseCli(argv: string[]): ParsedCli {
       'no-auth': { type: 'boolean' },
       root: { type: 'string', multiple: true },
       deny: { type: 'string', multiple: true },
+      'enable-shell': { type: 'boolean' },
       'disable-shell': { type: 'boolean' },
       'disable-screenshot': { type: 'boolean' },
       'enable-agent-memory': { type: 'boolean' },
       'shell-pool': { type: 'string' },
       'json-response': { type: 'boolean' },
       'sse-response': { type: 'boolean' },
+      stateless: { type: 'boolean' },
+      stateful: { type: 'boolean' },
     },
   });
 
@@ -149,12 +158,15 @@ export function parseCli(argv: string[]): ParsedCli {
     noAuth: values['no-auth'],
     roots: [...(values.root ?? []), ...positionals],
     denies: [...(values.deny ?? [])],
+    enableShell: values['enable-shell'],
     disableShell: values['disable-shell'],
     disableScreenshot: values['disable-screenshot'],
     enableAgentMemory: values['enable-agent-memory'],
     shellPool: values['shell-pool'],
     jsonResponse: values['json-response'],
     sseResponse: values['sse-response'],
+    stateless: values.stateless,
+    stateful: values.stateful,
   };
 }
 
@@ -181,11 +193,30 @@ export function buildConfig(cli: ParsedCli, env: NodeJS.ProcessEnv): AppConfig {
   const rawDenies = [...splitPaths(env.MCP_DENY_PATHS), ...cli.denies];
   const resolvedDenies = rawDenies.map((d) => path.resolve(normalizeUserPath(d)));
 
+  if (cli.enableShell && cli.disableShell) {
+    throw new Error('--enable-shell and --disable-shell cannot be used together');
+  }
+  if (cli.stateless && cli.stateful) {
+    throw new Error('--stateless and --stateful cannot be used together');
+  }
+
   const jsonResponse = cli.sseResponse
     ? false
     : cli.jsonResponse
       ? true
       : parseBool(env.MCP_JSON_RESPONSE, true);
+
+  const stateless = cli.stateful
+    ? false
+    : cli.stateless
+      ? true
+      : parseBool(env.MCP_STATELESS, jsonResponse);
+
+  const enableShell = cli.disableShell
+    ? false
+    : cli.enableShell
+      ? true
+      : parseBool(env.MCP_ENABLE_SHELL, transport === 'stdio');
 
   return {
     transport,
@@ -196,7 +227,7 @@ export function buildConfig(cli: ParsedCli, env: NodeJS.ProcessEnv): AppConfig {
     noAuth,
     allowedRoots: [...new Set(resolvedRoots)],
     deniedPaths: [...new Set(resolvedDenies)],
-    enableShell: cli.disableShell ? false : parseBool(env.MCP_ENABLE_SHELL, true),
+    enableShell,
     enableScreenshot: cli.disableScreenshot ? false : parseBool(env.MCP_ENABLE_SCREENSHOT, true),
     enableAgentMemory: cli.enableAgentMemory ?? parseBool(env.MCP_ENABLE_AGENT_MEMORY, false),
     blockSecretFiles: parseBool(env.MCP_BLOCK_SECRET_FILES, true),
@@ -209,6 +240,7 @@ export function buildConfig(cli: ParsedCli, env: NodeJS.ProcessEnv): AppConfig {
     commandTimeoutMs: parseIntOpt(env.MCP_COMMAND_TIMEOUT, 60_000, 1_000, 'commandTimeoutMs'),
     maxOutputBytes: parseIntOpt(env.MCP_MAX_OUTPUT, 1_048_576, 1_024, 'maxOutputBytes'),
     jsonResponse,
+    stateless,
     sessionIdleTimeoutMs: parseIntOpt(env.MCP_SESSION_IDLE_TIMEOUT, 4 * 60 * 60_000, 0, 'sessionIdleTimeoutMs'),
     logRequests: parseBool(env.MCP_LOG_REQUESTS, true),
   };

@@ -386,6 +386,10 @@ export function registerFsTools(server: McpServer, guard: PathGuard, undo: UndoS
           throw new AppError('NOT_FOUND', 'No matching backup found to restore');
         }
         const safeTarget = await guard.resolveForWrite(entry.path);
+        const snap = entry.existedBefore ? await undo.readSnapshot(entry) : null;
+        if (entry.existedBefore && !snap) {
+          throw new AppError('NOT_FOUND', `Snapshot file missing for backup ${entry.id}`);
+        }
         const preRestoreBackup = await undo.captureBefore(safeTarget, 'restore');
         if (!entry.existedBefore) {
           await rm(safeTarget, { force: true });
@@ -397,16 +401,12 @@ export function registerFsTools(server: McpServer, guard: PathGuard, undo: UndoS
             preRestoreBackupId: preRestoreBackup?.id,
           });
         }
-        const snap = await undo.readSnapshot(entry);
-        if (!snap) {
-          throw new AppError('NOT_FOUND', `Snapshot file missing for backup ${entry.id}`);
-        }
         await mkdir(path.dirname(safeTarget), { recursive: true });
-        await writeFile(safeTarget, snap);
+        await writeFile(safeTarget, snap!);
         return okJson({
           status: 'restored',
           path: safeTarget,
-          bytes: snap.length,
+          bytes: snap!.length,
           backupId: entry.id,
           preRestoreBackupId: preRestoreBackup?.id,
         });
