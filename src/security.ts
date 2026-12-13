@@ -84,16 +84,35 @@ function matchesAny(absPath: string, entries: PrefixEntry[]): boolean {
   return false;
 }
 
+const SAFE_TEMPLATE_NAMES = new Set([
+  '.env.example',
+  '.env.sample',
+  '.env.template',
+  '.env.dist',
+  '.env.defaults',
+]);
+
+export function isSecretFileName(absPath: string): boolean {
+  const base = path.basename(absPath).toLowerCase();
+  if (!base || SAFE_TEMPLATE_NAMES.has(base)) return false;
+  if (base === '.env' || base.startsWith('.env.') || base.endsWith('.env')) return true;
+  if (base.endsWith('.pem') || base.endsWith('.key') || base.endsWith('.p12') || base.endsWith('.pfx')) return true;
+  if (base === 'id_rsa' || base === 'id_ed25519' || base === 'id_ecdsa') return true;
+  return false;
+}
+
 export class PathGuard {
   readonly roots: string[];
   readonly denied: string[];
+  readonly blockSecretFiles: boolean;
   private readonly rootEntries: PrefixEntry[];
   private readonly denyEntries: PrefixEntry[];
 
-  constructor(roots: string[], denied: string[] = []) {
+  constructor(roots: string[], denied: string[] = [], blockSecretFiles = true) {
     if (!roots.length) throw new Error('At least one allowed root is required');
     this.roots = roots.map((r) => path.resolve(r));
     this.denied = denied.map((d) => path.resolve(d));
+    this.blockSecretFiles = blockSecretFiles;
     this.rootEntries = buildEntries(this.roots);
     this.denyEntries = buildEntries(this.denied);
   }
@@ -103,6 +122,7 @@ export class PathGuard {
   }
 
   isDenied(absPath: string): boolean {
+    if (this.blockSecretFiles && isSecretFileName(absPath)) return true;
     return this.denyEntries.length > 0 && matchesAny(absPath, this.denyEntries);
   }
 

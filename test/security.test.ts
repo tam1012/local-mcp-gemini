@@ -35,6 +35,21 @@ describe('PathGuard', () => {
     expect(guard.isRoot(root)).toBe(true);
     expect(guard.isAllowed(deniedFile)).toBe(false);
   });
+
+  it('automatically blocks secret filenames in nested subdirectories while allowing .env.example', () => {
+    const guard = new PathGuard([root], [], true);
+    expect(() => guard.resolve('sub/.env')).toThrow(AppError);
+    expect(() => guard.resolve('sub/.env.local')).toThrow(AppError);
+    expect(() => guard.resolve('sub/.env.production')).toThrow(AppError);
+    expect(() => guard.resolve('certs/server.pem')).toThrow(AppError);
+    expect(() => guard.resolve('certs/private.key')).toThrow(AppError);
+    expect(() => guard.resolve('keys/id_rsa')).toThrow(AppError);
+    expect(() => guard.resolve('.env.example')).not.toThrow();
+    expect(() => guard.resolve('sub/.env.sample')).not.toThrow();
+
+    const optOutGuard = new PathGuard([root], [], false);
+    expect(() => optOutGuard.resolve('sub/.env.local')).not.toThrow();
+  });
 });
 
 describe('assertSafeEnvName', () => {

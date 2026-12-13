@@ -97,6 +97,7 @@ Trình cài đặt `setup.mjs` sẽ hỏi thư mục cho phép, tự sinh 2 khó
 ## Bảo mật
 
 - **Khóa thư mục (PathGuard):** mọi thao tác file đều kiểm tra đường dẫn thật (`realpath`) chống thoát ra ngoài bằng `..` hoặc symlink/junction.
+- **Chặn file bí mật toàn cục (`MCP_BLOCK_SECRET_FILES=true`):** tự động chặn đọc/tìm kiếm/diff với `.env`, `.env.*`, `*.env`, `*.pem`, `*.key`, `*.p12`, `*.pfx`, `id_rsa`/`id_ed25519` trong mọi dự án con (vẫn cho phép đọc các file mẫu `.env.example`/`.sample`/`.template`).
 - **Danh sách chặn (`MCP_DENY_PATHS`):** luôn chặn `.env`, `.ssh`, dữ liệu trình duyệt và thư mục cấu hình agent ngay cả khi nằm trong thư mục cha.
 - **Chặn đọc biến bí mật:** `get_env_var` từ chối mọi tên biến chứa `MCP_`, `KEY`, `TOKEN`, `SECRET`, `PASSWORD`, `CREDENTIAL`, `AUTH`, `COOKIE`, `PRIVATE`, `CERT`.
 - **Xác thực thời gian hằng:** request không có key bị từ chối `401`, sai key bị từ chối `403` trước khi đọc nội dung body.

@@ -38,7 +38,7 @@ function buildInstructions(config: AppConfig, guard: PathGuard): string {
 }
 
 export function createServerBundle(config: AppConfig, undoDir?: string): ServerBundle {
-  const guard = new PathGuard(config.allowedRoots, config.deniedPaths);
+  const guard = new PathGuard(config.allowedRoots, config.deniedPaths, config.blockSecretFiles);
   const shell = new ShellExecutor(config.enableShell ? config.shellPoolSize : 0);
   const undo = new UndoStore(undoDir);
   const instructions = buildInstructions(config, guard);

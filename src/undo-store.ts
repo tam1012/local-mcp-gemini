@@ -7,7 +7,7 @@ import path from 'node:path';
 export interface UndoEntry {
   id: string;
   path: string;
-  operation: 'write_file' | 'edit_file' | 'delete';
+  operation: 'write_file' | 'edit_file' | 'delete' | 'restore';
   existedBefore: boolean;
   bytes: number;
   timestamp: string;

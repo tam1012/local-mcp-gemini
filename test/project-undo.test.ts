@@ -20,21 +20,24 @@ beforeAll(async () => {
   repoDir = path.join(tmp, 'sample-repo');
   undoDir = path.join(tmp, 'undo-store');
   mkdirSync(path.join(repoDir, 'src'), { recursive: true });
+  mkdirSync(path.join(repoDir, 'sub'), { recursive: true });
 
   writeFileSync(path.join(repoDir, 'README.md'), '# Sample Repo\nDemo overview text.\n');
   writeFileSync(path.join(repoDir, 'package.json'), JSON.stringify({ name: 'sample-repo', version: '0.1.0' }, null, 2));
   writeFileSync(path.join(repoDir, 'src', 'index.ts'), 'export const v = 1;\n');
   writeFileSync(path.join(repoDir, '.env'), 'SECRET_KEY=do-not-expose\n');
+  writeFileSync(path.join(repoDir, 'sub', '.env.local'), 'SUB_SECRET=v1\n');
 
   const git = (args: string[]) => execFileSync('git', ['-C', repoDir, ...args], { stdio: 'ignore' });
   git(['init', '-b', 'main']);
   git(['config', 'user.name', 'Test User']);
   git(['config', 'user.email', 'test@example.com']);
-  git(['add', 'README.md', 'package.json', 'src/index.ts']);
+  git(['add', 'README.md', 'package.json', 'src/index.ts', 'sub/.env.local']);
   git(['commit', '-m', 'Initial commit']);
 
-  // Leave an unstaged change in src/index.ts
+  // Leave unstaged changes in both src/index.ts and tracked sub/.env.local
   writeFileSync(path.join(repoDir, 'src', 'index.ts'), 'export const v = 2;\n');
+  writeFileSync(path.join(repoDir, 'sub', '.env.local'), 'SUB_SECRET=LEAKED_VALUE_999\n');
 
   const config: AppConfig = {
     transport: 'http',
@@ -47,6 +50,7 @@ beforeAll(async () => {
     enableShell: false, // proves git_inspect & project_overview work even when shell is disabled!
     enableScreenshot: false,
     enableAgentMemory: false,
+    blockSecretFiles: true,
     shellPoolSize: 0,
     commandTimeoutMs: 15_000,
     maxOutputBytes: 65_536,
@@ -113,6 +117,8 @@ describe('v1.1 tools: project_overview, git_inspect, undo_edit', () => {
     const diff = await call('git_inspect', { path: repoDir, action: 'diff' });
     expect(diff.result.content[0].text).toContain('-export const v = 1;');
     expect(diff.result.content[0].text).toContain('+export const v = 2;');
+    expect(diff.result.content[0].text).not.toContain('LEAKED_VALUE_999');
+    expect(diff.result.content[0].text).not.toContain('.env.local');
 
     const log = await call('git_inspect', { path: repoDir, action: 'log', limit: 5 });
     expect(log.result.content[0].text).toContain('Initial commit');
@@ -137,6 +143,15 @@ describe('v1.1 tools: project_overview, git_inspect, undo_edit', () => {
 
     const restoreEdit = await call('undo_edit', { action: 'restore', id: editInfo.backupId });
     expect(restoreEdit.result.isError).toBeFalsy();
+    const restoreEditInfo = JSON.parse(restoreEdit.result.content[0].text);
+    expect(restoreEditInfo.preRestoreBackupId).toBeTruthy();
+    expect(readFileSync(path.join(repoDir, 'src', 'index.ts'), 'utf-8')).toContain('v = 2');
+
+    // Undo the undo using preRestoreBackupId, then restore back to v = 2
+    const redoEdit = await call('undo_edit', { action: 'restore', id: restoreEditInfo.preRestoreBackupId });
+    expect(redoEdit.result.isError).toBeFalsy();
+    expect(readFileSync(path.join(repoDir, 'src', 'index.ts'), 'utf-8')).toContain('v = 999');
+    await call('undo_edit', { action: 'restore', id: editInfo.backupId });
     expect(readFileSync(path.join(repoDir, 'src', 'index.ts'), 'utf-8')).toContain('v = 2');
 
     // Delete file then restore it

@@ -36,8 +36,10 @@ try {
   console.log('\nlocal-mcp-gemini setup\n');
   const rootsRaw = (await rl.question(`Allowed root folder(s) (comma-separated) [${os.homedir()}]: `)).trim() || os.homedir();
   const port = (await rl.question('HTTP Port [8123]: ')).trim() || '8123';
-  const shellAns = (await rl.question('Enable run_command shell execution? [Y/n]: ')).trim().toLowerCase();
-  const enableShell = shellAns === '' || shellAns.startsWith('y');
+  console.log('\n  [!] Security note: Enabling run_command lets AI execute commands on this PC.');
+  console.log('      If exposing via a public tunnel, keep it OFF unless you specifically need it.');
+  const shellAns = (await rl.question('Enable run_command shell execution? [y/N]: ')).trim().toLowerCase();
+  const enableShell = shellAns.startsWith('y');
   const shotAns = (await rl.question('Enable screenshot tool? [Y/n]: ')).trim().toLowerCase();
   const enableShot = shotAns === '' || shotAns.startsWith('y');
   const memAns = (await rl.question('Enable read-only cross-agent memory reader (agent_memory)? [y/N]: ')).trim().toLowerCase();
@@ -65,6 +67,7 @@ try {
     `MCP_ENABLE_SHELL=${enableShell}`,
     `MCP_ENABLE_SCREENSHOT=${enableShot}`,
     `MCP_ENABLE_AGENT_MEMORY=${enableMem}`,
+    'MCP_BLOCK_SECRET_FILES=true',
     `MCP_SHELL_POOL_SIZE=${process.platform === 'win32' ? 1 : 0}`,
     'MCP_COMMAND_TIMEOUT=60000',
     'MCP_MAX_OUTPUT=1048576',

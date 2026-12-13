@@ -66,6 +66,7 @@ Also works with **Claude.ai** (Custom Connectors), **ChatGPT** (Developer Mode A
 ## Security
 
 - Strict `PathGuard` sandbox with symlink/junction and dangling-link escape checks.
+- **Global secret-file blocking (`MCP_BLOCK_SECRET_FILES=true`):** automatically blocks reading, grepping, and git-diffing `.env`, `.env.*`, `*.env`, `*.pem`, `*.key`, `*.p12`, `*.pfx`, and SSH private keys across all subdirectories (safe templates like `.env.example` remain readable).
 - Explicit `MCP_DENY_PATHS` blocking `.env`, SSH/cloud credentials, browser profiles, and agent config dirs.
 - `get_env_var` always blocks sensitive variable names (`MCP_*`, `*KEY*`, `*TOKEN*`, `*SECRET*`, `*PASSWORD*`, `*AUTH*`, etc.).
 - Constant-time Bearer (`Authorization: Bearer`) and URL key (`?key=`) authentication checked before reading request bodies.

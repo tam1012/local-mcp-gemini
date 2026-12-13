@@ -23,8 +23,26 @@ async function runGitReadOnly(
   timeoutMs = 15_000,
   maxBytes = 256_000
 ) {
-  return shell.spawnProcess(gitExe(), ['-C', repoDir, '--no-pager', ...gitArgs], repoDir, timeoutMs, maxBytes);
+  return shell.spawnProcess(
+    gitExe(),
+    ['-C', repoDir, '-c', 'core.fsmonitor=false', '-c', 'diff.external=', '--no-pager', ...gitArgs],
+    repoDir,
+    timeoutMs,
+    maxBytes
+  );
 }
+
+const GIT_SECRET_EXCLUDES = [
+  ':!.env',
+  ':!.env.*',
+  ':!*.env',
+  ':!**/.env',
+  ':!**/.env.*',
+  ':!*.pem',
+  ':!*.key',
+  ':!*.p12',
+  ':!*.pfx',
+];
 
 async function buildCompactTree(root: string, guard: PathGuard, maxDepth = 2, maxItems = 120): Promise<string[]> {
   const lines: string[] = [];
@@ -112,16 +130,16 @@ export function registerProjectTools(
           if (rev?.trim()) args.push(rev.trim());
           if (safeRelFile) args.push('--', safeRelFile);
         } else if (action === 'show') {
-          args = ['show', '--no-color'];
+          args = ['show', '--no-color', '--no-ext-diff'];
           if (stat_only) args.push('--stat');
           args.push(rev?.trim() || 'HEAD');
-          args.push('--', safeRelFile ?? '.', ':!.env', ':!*.env');
+          args.push('--', safeRelFile ?? '.', ...GIT_SECRET_EXCLUDES);
         } else {
           // diff
-          args = ['diff', '--no-color'];
+          args = ['diff', '--no-color', '--no-ext-diff'];
           if (staged) args.push('--cached');
           if (stat_only) args.push('--stat');
-          args.push('--', safeRelFile ?? '.', ':!.env', ':!*.env');
+          args.push('--', safeRelFile ?? '.', ...GIT_SECRET_EXCLUDES);
         }
 
         const res = await runGitReadOnly(shell, repoDir, args);

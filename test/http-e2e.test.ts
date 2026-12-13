@@ -30,6 +30,7 @@ beforeAll(async () => {
     enableShell: true,
     enableScreenshot: false,
     enableAgentMemory: true,
+    blockSecretFiles: true,
     shellPoolSize: process.platform === 'win32' ? 1 : 0,
     commandTimeoutMs: 15_000,
     maxOutputBytes: 65_536,

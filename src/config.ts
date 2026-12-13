@@ -16,6 +16,7 @@ export interface AppConfig {
   enableShell: boolean;
   enableScreenshot: boolean;
   enableAgentMemory: boolean;
+  blockSecretFiles: boolean;
   shellPoolSize: number;
   commandTimeoutMs: number;
   maxOutputBytes: number;
@@ -25,7 +26,7 @@ export interface AppConfig {
 }
 
 export const SERVER_NAME = 'local-mcp-gemini';
-export const SERVER_VERSION = '1.1.0';
+export const SERVER_VERSION = '1.1.1';
 
 export const HELP_TEXT = `local-mcp-gemini v${SERVER_VERSION} — Fast local MCP server
 
@@ -198,6 +199,7 @@ export function buildConfig(cli: ParsedCli, env: NodeJS.ProcessEnv): AppConfig {
     enableShell: cli.disableShell ? false : parseBool(env.MCP_ENABLE_SHELL, true),
     enableScreenshot: cli.disableScreenshot ? false : parseBool(env.MCP_ENABLE_SCREENSHOT, true),
     enableAgentMemory: cli.enableAgentMemory ?? parseBool(env.MCP_ENABLE_AGENT_MEMORY, false),
+    blockSecretFiles: parseBool(env.MCP_BLOCK_SECRET_FILES, true),
     shellPoolSize: parseIntOpt(
       cli.shellPool ?? env.MCP_SHELL_POOL_SIZE,
       process.platform === 'win32' ? 1 : 0,
