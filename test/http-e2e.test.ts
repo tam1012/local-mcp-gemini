@@ -38,7 +38,7 @@ beforeAll(async () => {
     logRequests: false,
   };
 
-  const bundle = createServerBundle(config);
+  const bundle = createServerBundle(config, path.join(root, '.test-undo'));
   const srv = await startHttpServer({ config, createMcpServer: bundle.createMcpServer });
   const port = (srv.address() as AddressInfo).port;
   baseUrl = `http://127.0.0.1:${port}`;

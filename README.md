@@ -11,7 +11,9 @@ A fast, clean-room **Model Context Protocol (MCP)** server written in TypeScript
 - **Native Ripgrep search (`@vscode/ripgrep`):** Multi-threaded Rust search for `find_files` and `grep`, automatically skipping `node_modules`, `.git`, `dist`, `target`, `build`, and enforcing denied-path filtering on every result.
 - **Antivirus-safe persistent PowerShell pool (Windows):** Keeps a clean `powershell.exe -NoLogo -NoProfile -Command -` REPL warm (no `-EncodedCommand`, no nested base64 decode — avoids AV false positives like Kaspersky) cutting PowerShell command latency from ~330 ms to ~30 ms.
 - **Zero-Express raw `node:http` transport:** Constant-time auth (`timingSafeEqual`) before body parsing, compact JSON responses by default (`MCP_JSON_RESPONSE=true`), and automatic `gzip` compression for low-latency remote tunnels.
-- **Batched tools to cut round-trips:** `read_files` reads up to 20 files in parallel; `edit_file` applies multiple exact edits atomically in one call.
+- **Batched & 1-shot tools to cut round-trips:** `project_overview` returns a 2-level tree, key doc previews (`AGENTS.md`/`README`/`package.json`), Git status/log, and matching agent memories in a single call; `read_files` reads up to 20 files in parallel; `edit_file` applies multiple exact edits atomically.
+- **Read-only Git inspection (`git_inspect`):** Inspect `status`, `diff`, `log`, `branch`, and `show` (`readOnlyHint: true`) without triggering destructive shell confirmations, while excluding `.env` files from diffs.
+- **Automatic pre-edit/pre-delete backups (`undo_edit`):** Automatically snapshots regular files (rolling 50-entry history outside your project repos, up to 5 MB/file) before `write_file`, `edit_file`, or `delete` so mistakes can be reverted in one call.
 - **Optional native cross-agent memory reader (`agent_memory`):** Pure async Node.js read-only lookup across local AI coding agent notes (Antigravity, Claude Code, ZCode, Codex, DSH) with automatic secret redaction and 2FA file quarantine (~30–70 ms vs ~1.4–2.0 s via external shell scripts).
 
 ### Measured Windows Benchmarks (15+ real project directories)

@@ -1,6 +1,6 @@
 {
   "name": "local-mcp-gemini",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "High-performance local MCP server built from scratch for Gemini Web, Claude.ai, ChatGPT, and local AI clients — ripgrep search, fast Windows shell pool, native cross-agent memory reader, and zero-Express HTTP transport.",
   "license": "MIT",
   "repository": {

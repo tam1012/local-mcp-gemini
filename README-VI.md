@@ -13,7 +13,9 @@ Máy chủ **Model Context Protocol (MCP)** hiệu năng cao viết thuần Type
 | **Tìm kiếm Ripgrep native** | Tích hợp sẵn `@vscode/ripgrep` (Rust đa luồng), tự bỏ qua `node_modules`, `.git`, `dist`, `target`, `build` và lọc chặt danh sách chặn. |
 | **PowerShell giữ sẵn thân thiện diệt virus (Windows)** | Dùng tiến trình `powershell.exe -NoLogo -NoProfile -Command -` sạch (không dùng `-EncodedCommand` hay mã hóa base64 lồng nhau nên không bị Kaspersky/AV nhận nhầm), giảm độ trễ mỗi lệnh từ ~330 ms xuống ~30 ms. |
 | **HTTP thuần `node:http` (không qua Express)** | Xác thực mật khẩu theo thời gian hằng (`timingSafeEqual`) trước khi đọc body, mặc định trả JSON gọn (`MCP_JSON_RESPONSE=true`) và nén `gzip` tự động để tối ưu qua đường hầm Internet. |
-| **Thao tác gộp giảm vòng gọi mạng** | `read_files` đọc song song tối đa 20 file trong 1 lượt; `edit_file` sửa nhiều đoạn nguyên tử (atomic) trong 1 lượt. |
+| **Thao tác gộp giảm vòng gọi mạng** | `project_overview` nắm trọn 1 dự án (cây thư mục + tài liệu + Git + memory) trong 1 lượt; `read_files` đọc song song 20 file; `edit_file` sửa nhiều đoạn nguyên tử trong 1 lượt. |
+| **Tự sao lưu & Hoàn tác (`undo_edit`)** | Trước mỗi lần `write_file`, `edit_file` hoặc xóa file, server tự cất bản gốc (lưu 50 bản gần nhất ngoài thư mục Git), giúp hoàn tác trong 1 giây nếu AI sửa nhầm. |
+| **Xem Git chỉ-đọc (`git_inspect`)** | Xem `status`, `diff`, `log`, `branch`, `show` gắn nhãn chỉ-đọc (`readOnlyHint: true`), tự ẩn `.env` và không làm phiền xác nhận như chạy lệnh shell. |
 | **Đọc ghi chú đa agent native (tùy chọn)** | Tool `agent_memory` (chỉ đọc) quét song song ghi chú của Antigravity, Claude Code, ZCode, Codex, DSH ngay trong Node.js (~30–70 ms), tự động che mật khẩu/token và cách ly file 2FA. |
 
 ### Kết quả đo thực tế trên Windows (workspace thực tế >15 dự án)
@@ -83,7 +85,8 @@ Trình cài đặt `setup.mjs` sẽ hỏi thư mục cho phép, tự sinh 2 khó
 
 | Nhóm | Công cụ | Mô tả |
 |---|---|---|
-| **Thư mục & File** | `list_directory`, `directory_tree`, `read_file`, `read_files`, `write_file`, `edit_file`, `file_ops` | Duyệt thư mục, đọc 1 hoặc nhiều file song song, ghi/sửa nhiều chỗ nguyên tử, tạo/sao chép/di chuyển/xóa an toàn trong sandbox |
+| **Thư mục & File** | `list_directory`, `directory_tree`, `read_file`, `read_files`, `write_file`, `edit_file`, `file_ops`, `undo_edit` | Duyệt thư mục, đọc nhiều file song song, ghi/sửa nguyên tử, tự sao lưu trước khi sửa/xóa và hoàn tác 1 bước bằng `undo_edit` |
+| **Dự án & Git (chỉ đọc)** | `project_overview`, `git_inspect` | 1 lần gọi lấy trọn bức tranh dự án (cây thư mục, `AGENTS.md`/`README`/`package.json`, Git, memory); kiểm tra Git (`status`/`diff`/`log`/`branch`/`show`) không cần chạy shell |
 | **Tìm kiếm (Ripgrep)** | `find_files`, `grep` | Tìm tên file theo glob và tìm nội dung văn bản/regex siêu nhanh |
 | **Hệ thống & Lệnh** | `run_command`, `system_info`, `get_env_var`, `disk_usage`, `diff_files` | Chạy PowerShell/cmd/bash có timeout + giới hạn output, xem thông tin máy, so sánh file; `get_env_var` chặn toàn bộ biến nhạy cảm |
 | **Ảnh & Màn hình** | `read_image`, `screenshot` | Đọc ảnh PNG/JPEG/GIF/WebP và chụp màn hình desktop trả về dạng ảnh MCP |

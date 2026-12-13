@@ -3,6 +3,7 @@ import path from 'node:path';
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
 import { AppError, type PathGuard, toErrorResult } from '../security.js';
+import type { UndoStore } from '../undo-store.js';
 
 const MAX_READ_BYTES = 10 * 1024 * 1024;
 const SKIP_TREE_DIRS = new Set(['node_modules', '.git', 'dist', '.next', 'coverage']);
@@ -25,7 +26,7 @@ function sliceLines(buf: Buffer, startLine?: number, endLine?: number): { text: 
   return { text: lines.slice(s - 1, e).join('\n'), totalLines, shown: [s, e] };
 }
 
-export function registerFsTools(server: McpServer, guard: PathGuard): void {
+export function registerFsTools(server: McpServer, guard: PathGuard, undo: UndoStore): void {
   // 1. list_directory
   server.tool(
     'list_directory',
@@ -205,6 +206,7 @@ export function registerFsTools(server: McpServer, guard: PathGuard): void {
     async ({ path: fileInput, content, append }) => {
       try {
         const file = await guard.resolveForWrite(fileInput);
+        const backup = await undo.captureBefore(file, 'write_file');
         await mkdir(path.dirname(file), { recursive: true });
         if (append) {
           let existing = '';
@@ -213,7 +215,7 @@ export function registerFsTools(server: McpServer, guard: PathGuard): void {
         } else {
           await writeFile(file, content, 'utf-8');
         }
-        return okJson({ status: 'ok', path: file, bytes: Buffer.byteLength(content, 'utf-8'), append });
+        return okJson({ status: 'ok', path: file, bytes: Buffer.byteLength(content, 'utf-8'), append, backupId: backup?.id });
       } catch (err) {
         return toErrorResult(err);
       }
@@ -267,8 +269,9 @@ export function registerFsTools(server: McpServer, guard: PathGuard): void {
           }
         }
 
+        const backup = await undo.captureBefore(file, 'edit_file');
         await writeFile(file, text, 'utf-8');
-        return okJson({ status: 'ok', path: file, replacements: totalReplacements });
+        return okJson({ status: 'ok', path: file, replacements: totalReplacements, backupId: backup?.id });
       } catch (err) {
         return toErrorResult(err);
       }
@@ -318,8 +321,9 @@ export function registerFsTools(server: McpServer, guard: PathGuard): void {
           if (guard.isRoot(target)) {
             throw new AppError('ACCESS_DENIED', 'Cannot delete an allowed root directory itself');
           }
+          const backup = await undo.captureBefore(target, 'delete');
           await rm(target, { recursive, force: false });
-          return okJson({ status: 'ok', deleted: target });
+          return okJson({ status: 'ok', deleted: target, backupId: backup?.id });
         }
         if (!destination?.trim()) {
           throw new AppError('INVALID_ARGUMENT', `destination is required for op="${op}"`);
@@ -341,6 +345,58 @@ export function registerFsTools(server: McpServer, guard: PathGuard): void {
         await mkdir(path.dirname(dst), { recursive: true });
         await rename(src, dst);
         return okJson({ status: 'ok', from: src, to: dst });
+      } catch (err) {
+        return toErrorResult(err);
+      }
+    }
+  );
+
+  // 8. undo_edit (list & restore automatic pre-edit/pre-delete backups)
+  server.tool(
+    'undo_edit',
+    'List or restore automatic backups saved before write_file, edit_file, or file delete operations (last 50 file changes up to 5MB each).',
+    {
+      action: z.enum(['list', 'restore']).default('list'),
+      id: z.string().optional().describe('Specific backupId to restore (for action="restore")'),
+      path: z.string().optional().describe('Optional file path to filter list or restore the latest backup for that file'),
+      limit: z.number().int().min(1).max(50).optional().default(15),
+    },
+    { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
+    async ({ action, id, path: pathInput, limit }) => {
+      try {
+        const resolvedFilter = pathInput?.trim() ? guard.resolve(pathInput) : undefined;
+
+        if (action === 'list') {
+          const entries = await undo.list(limit, resolvedFilter);
+          return okJson({
+            count: entries.length,
+            backups: entries.map((e) => ({
+              id: e.id,
+              path: e.path,
+              operation: e.operation,
+              existedBefore: e.existedBefore,
+              bytes: e.bytes,
+              timestamp: e.timestamp,
+            })),
+          });
+        }
+
+        const entry = await undo.getEntry(id?.trim() || undefined, resolvedFilter);
+        if (!entry) {
+          throw new AppError('NOT_FOUND', 'No matching backup found to restore');
+        }
+        const safeTarget = await guard.resolveForWrite(entry.path);
+        if (!entry.existedBefore) {
+          await rm(safeTarget, { force: true });
+          return okJson({ status: 'restored', action: 'removed_newly_created_file', path: safeTarget, backupId: entry.id });
+        }
+        const snap = await undo.readSnapshot(entry);
+        if (!snap) {
+          throw new AppError('NOT_FOUND', `Snapshot file missing for backup ${entry.id}`);
+        }
+        await mkdir(path.dirname(safeTarget), { recursive: true });
+        await writeFile(safeTarget, snap);
+        return okJson({ status: 'restored', path: safeTarget, bytes: snap.length, backupId: entry.id });
       } catch (err) {
         return toErrorResult(err);
       }
