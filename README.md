@@ -16,15 +16,42 @@ A fast, clean-room **Model Context Protocol (MCP)** server written in TypeScript
 - **Automatic pre-edit/pre-delete backups (`undo_edit`):** Automatically snapshots regular files (rolling 50-entry history outside your project repos, up to 5 MB/file) before `write_file`, `edit_file`, or `delete` so mistakes can be reverted in one call.
 - **Optional native cross-agent memory reader (`agent_memory`):** Pure async Node.js read-only lookup across local AI coding agent notes (Antigravity, Claude Code, ZCode, Codex, DSH) with automatic secret redaction and 2FA file quarantine (~30–70 ms vs ~1.4–2.0 s via external shell scripts).
 
-### Measured Windows Benchmarks (15+ real project directories)
+### Reproducible Windows Benchmarks (`v1.1.2`)
 
-| Operation | Typical JS MCP Server (cold PS + JS walk) | `local-mcp-gemini` | Speedup |
-|---|---:|---:|---:|
-| `find_files` (`*.md`) | 652 ms | **79 ms** | **8.2x** |
-| `grep` (workspace search) | 6,624 ms | **748 ms** | **8.9x** |
-| `run_command` (PowerShell) | 331 ms | **31 ms** | **10.7x** |
-| `agent_memory` (`Map`) | 1,378 ms | **28 ms** | **48.5x** |
-| `agent_memory` (`Search`) | 1,957 ms | **72 ms** | **27.2x** |
+![local-mcp-gemini v1.1.2 Windows Benchmark](assets/benchmark-en.png)
+
+Measured on **Intel Core i3-1220P · 16 GB RAM · Windows 10 · Node.js v24.19.0** over the full **Stateless HTTP** pipeline (constant-time Auth + `PathGuard` + JSON-RPC) against a reproducible 30-package monorepo fixture (2,502 source files + `.gitignore` build caches, 15 measured runs + 3 warmup, median `p50`).
+
+| Operation | Scope | Baseline (`p50`) | `local-mcp-gemini` (`p50`) | Speedup |
+|---|---|---:|---:|---:|
+| `read_files` (10 files) | 10 TS files (~100 KB total) | 145.2 ms *(10 sequential calls)* | **15.4 ms** *(1 parallel batch call)* | **9.4×** |
+| `run_command` (PowerShell)* | `Write-Output ok` | 219.6 ms *(cold PowerShell spawn)* | **31.7 ms** *(warm AV-safe REPL pool)* | **6.9×** |
+| `edit_file` (5 atomic edits) | 5 edits + auto `undo_edit` backup | 75.4 ms *(5 sequential edit calls)* | **16.0 ms** *(1 atomic batch + backup)* | **4.7×** |
+| `grep` (`"createPrismaClient"`) | 30 pkgs · 2,502 src + `.gitignore` caches | 275.4 ms *(pure JS walk, 16x async)* | **103.9 ms** *(Ripgrep, `.gitignore`-aware)* | **2.7×** |
+| `project_overview` (1-shot) | Tree + docs + Git status & log | 177.1 ms *(5 sequential MCP calls)* | **80.0 ms** *(1 parallel 1-shot call)* | **2.2×** |
+
+<details>
+<summary>End-to-End Tool Latencies (Stateless HTTP · p50 / p95)</summary>
+
+| Tool | Workload | Median (`p50`) | `p95` |
+|---|---|---:|---:|
+| `system_info` | Stateless HTTP + Auth + JSON-RPC ping | **14.8 ms** | 16.6 ms |
+| `read_file` | Read single ~10 KB TypeScript file | **16.1 ms** | 19.4 ms |
+| `edit_file` (×5 + undo) | 5 atomic edits + auto pre-edit backup | **16.0 ms** | 23.9 ms |
+| `find_files` (ripgrep) | Glob across 30 packages (2,502 files) | **63.0 ms** | 70.0 ms |
+| `git_inspect` (`status`) | Read-only Git status (no shell confirm) | **63.7 ms** | 70.6 ms |
+| `git_inspect` (`log -n 10`) | Read-only last 10 commits inspection | **63.7 ms** | 70.9 ms |
+| `project_overview` | 1-shot tree + docs + Git status/log | **80.0 ms** | 93.2 ms |
+
+</details>
+
+*\*`run_command` is benchmarked with `MCP_ENABLE_SHELL=true` (HTTP mode disables shell execution by default for safety). Over real Internet tunnels (Gemini Web / Claude.ai / ChatGPT), batched tools like `read_files`, `edit_file`, and `project_overview` save 4–9 network round-trips per turn.*
+
+**Reproduce on your machine** (auto-generates and cleans up the temporary monorepo fixture):
+
+```bash
+npm run bench
+```
 
 ---
 

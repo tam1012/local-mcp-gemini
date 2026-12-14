@@ -18,15 +18,42 @@ Máy chủ **Model Context Protocol (MCP)** hiệu năng cao viết thuần Type
 | **Xem Git chỉ-đọc (`git_inspect`)** | Xem `status`, `diff`, `log`, `branch`, `show` gắn nhãn chỉ-đọc (`readOnlyHint: true`), tự ẩn `.env` và không làm phiền xác nhận như chạy lệnh shell. |
 | **Đọc ghi chú đa agent native (tùy chọn)** | Tool `agent_memory` (chỉ đọc) quét song song ghi chú của Antigravity, Claude Code, ZCode, Codex, DSH ngay trong Node.js (~30–70 ms), tự động che mật khẩu/token và cách ly file 2FA. |
 
-### Kết quả đo thực tế trên Windows (workspace thực tế >15 dự án)
+### Kết quả đo thực tế trên Windows (`v1.1.2` — tự kiểm chứng được)
 
-| Tác vụ | Server JS thông thường (cold PS + JS search) | `local-mcp-gemini` | Tăng tốc |
-|---|---:|---:|---:|
-| `find_files` (`*.md`) | 652 ms | **79 ms** | **8,2x** |
-| `grep` (tìm chuỗi toàn thư mục) | 6.624 ms | **748 ms** | **8,9x** |
-| `run_command` (PowerShell) | 331 ms | **31 ms** | **10,7x** |
-| `agent_memory` (`Map`) | 1.378 ms | **28 ms** | **48,5x** |
-| `agent_memory` (`Search`) | 1.957 ms | **72 ms** | **27,2x** |
+![Hiệu năng thực tế local-mcp-gemini v1.1.2 trên Windows](assets/benchmark-vi.png)
+
+Đo trên **Intel Core i3-1220P · 16 GB RAM · Windows 10 · Node.js v24.19.0** qua trọn vẹn pipeline **Stateless HTTP** (xác thực constant-time + `PathGuard` + JSON-RPC) trên monorepo mẫu 30 gói (2.502 file mã nguồn + cache `.gitignore`, 15 lượt đo chính + 3 lượt chạy nóng, lấy trung vị `p50`).
+
+| Tác vụ | Phạm vi đo | Cách chạy thường (`p50`) | `local-mcp-gemini` (`p50`) | Tăng tốc |
+|---|---|---:|---:|---:|
+| `read_files` (10 file) | 10 file TypeScript (~100 KB) | 145,2 ms *(10 lần gọi lẻ)* | **15,4 ms** *(1 lần gọi gộp song song)* | **9,4×** |
+| `run_command` (PowerShell)* | `Write-Output ok` | 219,6 ms *(mở mới PowerShell)* | **31,7 ms** *(Warm REPL pool)* | **6,9×** |
+| `edit_file` (5 đoạn nguyên tử) | Sửa 5 chỗ + tự lưu bản sao `undo_edit` | 75,4 ms *(5 lần sửa lẻ)* | **16,0 ms** *(1 lần sửa gộp + backup)* | **4,7×** |
+| `grep` (`"createPrismaClient"`) | 30 gói · 2.502 file + cache `.gitignore` | 275,4 ms *(duyệt JS thuần, 16 luồng)* | **103,9 ms** *(Ripgrep tự đọc `.gitignore`)* | **2,7×** |
+| `project_overview` (1 lượt) | Cây thư mục + tài liệu + Git | 177,1 ms *(5 lệnh MCP gọi lẻ)* | **80,0 ms** *(1 lệnh gộp song song)* | **2,2×** |
+
+<details>
+<summary>Độ trễ End-to-End từng công cụ (Stateless HTTP · p50 / p95)</summary>
+
+| Công cụ | Tác vụ | Trung vị (`p50`) | `p95` |
+|---|---|---:|---:|
+| `system_info` | Ping hệ thống qua Stateless HTTP + Auth | **14,8 ms** | 16,6 ms |
+| `read_file` | Đọc 1 file TypeScript (~10 KB) | **16,1 ms** | 19,4 ms |
+| `edit_file` (×5 + undo) | Sửa nguyên tử 5 đoạn + tự sao lưu hoàn tác | **16,0 ms** | 23,9 ms |
+| `find_files` (ripgrep) | Quét glob 30 gói (2.502 file) | **63,0 ms** | 70,0 ms |
+| `git_inspect` (`status`) | Xem trạng thái Git chỉ-đọc (không gọi shell) | **63,7 ms** | 70,6 ms |
+| `git_inspect` (`log -n 10`) | Xem 10 commit gần nhất (chỉ-đọc) | **63,7 ms** | 70,9 ms |
+| `project_overview` | 1 lệnh lấy cây thư mục + docs + Git | **80,0 ms** | 93,2 ms |
+
+</details>
+
+*\*`run_command` được đo khi bật `MCP_ENABLE_SHELL=true` (mặc định chế độ HTTP tắt shell để an toàn). Khi dùng thực tế qua Internet/tunnel (Gemini Web, Claude.ai, ChatGPT), các công cụ gộp như `read_files`, `edit_file`, `project_overview` còn giảm 4–9 vòng đi về qua mạng cho mỗi lượt hỏi.*
+
+**Tự chạy đo kiểm chứng trên máy của bạn** (tự tạo monorepo mẫu rồi tự xóa sạch sau khi đo):
+
+```powershell
+npm run bench
+```
 
 ---
 
