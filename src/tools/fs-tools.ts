@@ -1,9 +1,11 @@
-import { cp, lstat, mkdir, readdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
+import { isUtf8 } from 'node:buffer';
+import { appendFile, cp, lstat, mkdir, readdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
+import { existsSync } from 'node:fs';
 import path from 'node:path';
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
 import { AppError, type PathGuard, toErrorResult } from '../security.js';
-import type { UndoStore } from '../undo-store.js';
+import type { UndoEntry, UndoStore } from '../undo-store.js';
 
 const MAX_READ_BYTES = 10 * 1024 * 1024;
 const SKIP_TREE_DIRS = new Set(['node_modules', '.git', 'dist', '.next', 'coverage']);
@@ -24,6 +26,25 @@ function sliceLines(buf: Buffer, startLine?: number, endLine?: number): { text: 
   const e = Math.min(totalLines, endLine ?? totalLines);
   if (s > totalLines) return { text: '', totalLines, shown: [s, totalLines] };
   return { text: lines.slice(s - 1, e).join('\n'), totalLines, shown: [s, e] };
+}
+
+/** Tell the model explicitly when a change cannot be undone. */
+function backupInfo(backup: UndoEntry | null) {
+  return backup ? { backupId: backup.id } : { warning: 'No backup was saved; this change cannot be undone with undo_edit.' };
+}
+
+const toCrlf = (s: string) => s.replace(/\r?\n/g, '\r\n');
+const toLf = (s: string) => s.replace(/\r\n/g, '\n');
+
+/**
+ * Models send "\n" while Windows files often use "\r\n". Returns how to adapt an edit to the
+ * file so multi-line targets match and the file keeps its own line endings.
+ */
+function lineEndingAdapter(text: string, target: string): (edit: string) => string {
+  if (!text.includes('\r\n')) return toLf;
+  if (!/(^|[^\r])\n/.test(text)) return toCrlf;
+  // Mixed line endings: prefer an exact match, then try the Windows form
+  return !text.includes(target) && text.includes(toCrlf(target)) ? toCrlf : (s) => s;
 }
 
 export function registerFsTools(server: McpServer, guard: PathGuard, undo: UndoStore): void {
@@ -201,25 +222,20 @@ export function registerFsTools(server: McpServer, guard: PathGuard, undo: UndoS
       path: z.string().describe('Destination file path'),
       content: z.string().describe('Full text content to write'),
       append: z.boolean().optional().default(false).describe('Append to end instead of overwriting'),
+      allow_no_backup: z.boolean().optional().default(false).describe('Continue even if no backup can be saved (over 50MB / 5000 items). Ask the user first.'),
     },
     { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
-    async ({ path: fileInput, content, append }) => {
+    async ({ path: fileInput, content, append, allow_no_backup }) => undo.runExclusive(async () => {
       try {
         const file = await guard.resolveForWrite(fileInput);
-        const backup = await undo.captureBefore(file, 'write_file');
+        const backup = await undo.captureBefore(file, 'write_file', { allowNoBackup: allow_no_backup });
         await mkdir(path.dirname(file), { recursive: true });
-        if (append) {
-          let existing = '';
-          try { existing = await readFile(file, 'utf-8'); } catch { /* new file */ }
-          await writeFile(file, existing + content, 'utf-8');
-        } else {
-          await writeFile(file, content, 'utf-8');
-        }
-        return okJson({ status: 'ok', path: file, bytes: Buffer.byteLength(content, 'utf-8'), append, backupId: backup?.id });
+        await (append ? appendFile : writeFile)(file, content, 'utf-8');
+        return okJson({ status: 'ok', path: file, bytes: Buffer.byteLength(content, 'utf-8'), append, ...backupInfo(backup) });
       } catch (err) {
         return toErrorResult(err);
       }
-    }
+    })
   );
 
   // 6. edit_file (single or atomic multi-edit patch)
@@ -238,16 +254,24 @@ export function registerFsTools(server: McpServer, guard: PathGuard, undo: UndoS
         )
         .min(1)
         .max(50),
+      allow_no_backup: z.boolean().optional().default(false).describe('Continue even if no backup can be saved (over 50MB / 5000 items). Ask the user first.'),
     },
     { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
-    async ({ path: fileInput, edits }) => {
+    async ({ path: fileInput, edits, allow_no_backup }) => undo.runExclusive(async () => {
       try {
         const file = await guard.resolveExisting(fileInput);
-        let text = await readFile(file, 'utf-8');
+        const buf = await readFile(file);
+        if (!isUtf8(buf)) {
+          throw new AppError('INVALID_ARGUMENT', `File is not UTF-8 text, editing it would corrupt it: ${file}`);
+        }
+        let text = buf.toString('utf-8');
         let totalReplacements = 0;
 
         for (let i = 0; i < edits.length; i++) {
-          const { target, replacement, replace_all } = edits[i];
+          const { replace_all } = edits[i];
+          const adapt = lineEndingAdapter(text, edits[i].target);
+          const target = adapt(edits[i].target);
+          const replacement = adapt(edits[i].replacement);
           const first = text.indexOf(target);
           if (first < 0) {
             throw new AppError('INVALID_ARGUMENT', `Edit #${i + 1}: target text not found in ${file}`);
@@ -269,27 +293,34 @@ export function registerFsTools(server: McpServer, guard: PathGuard, undo: UndoS
           }
         }
 
-        const backup = await undo.captureBefore(file, 'edit_file');
+        const backup = await undo.captureBefore(file, 'edit_file', { allowNoBackup: allow_no_backup });
         await writeFile(file, text, 'utf-8');
-        return okJson({ status: 'ok', path: file, replacements: totalReplacements, backupId: backup?.id });
+        return okJson({ status: 'ok', path: file, replacements: totalReplacements, ...backupInfo(backup) });
       } catch (err) {
         return toErrorResult(err);
       }
-    }
+    })
   );
+
+  /** Back up a copy/move destination that is about to be overwritten. */
+  async function backupExisting(dst: string, op: 'copy' | 'move', allowNoBackup: boolean) {
+    if (!existsSync(dst)) return {};
+    return { overwroteExisting: true, ...backupInfo(await undo.captureBefore(dst, op, { allowNoBackup })) };
+  }
 
   // 7. file_ops (mkdir, copy, move, delete, stat, exists)
   server.tool(
     'file_ops',
-    'Perform filesystem operations: exists, stat, mkdir, copy, move, or delete within allowed roots.',
+    'Perform filesystem operations: exists, stat, mkdir, copy, move, or delete within allowed roots. Deleted or overwritten files and folders are backed up first (see undo_edit).',
     {
       op: z.enum(['exists', 'stat', 'mkdir', 'copy', 'move', 'delete']),
       path: z.string().describe('Primary target path'),
       destination: z.string().optional().describe('Destination path (required for copy/move)'),
       recursive: z.boolean().optional().default(true).describe('Allow recursive copy/delete'),
+      allow_no_backup: z.boolean().optional().default(false).describe('Continue even if no backup can be saved (over 50MB / 5000 items). Ask the user first.'),
     },
     { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
-    async ({ op, path: targetInput, destination, recursive }) => {
+    async ({ op, path: targetInput, destination, recursive, allow_no_backup }) => undo.runExclusive(async () => {
       try {
         if (op === 'exists') {
           try {
@@ -321,9 +352,9 @@ export function registerFsTools(server: McpServer, guard: PathGuard, undo: UndoS
           if (guard.isRoot(target)) {
             throw new AppError('ACCESS_DENIED', 'Cannot delete an allowed root directory itself');
           }
-          const backup = await undo.captureBefore(target, 'delete');
+          const backup = await undo.captureBefore(target, 'delete', { allowNoBackup: allow_no_backup });
           await rm(target, { recursive, force: false });
-          return okJson({ status: 'ok', deleted: target, backupId: backup?.id });
+          return okJson({ status: 'ok', deleted: target, ...backupInfo(backup) });
         }
         if (!destination?.trim()) {
           throw new AppError('INVALID_ARGUMENT', `destination is required for op="${op}"`);
@@ -332,9 +363,10 @@ export function registerFsTools(server: McpServer, guard: PathGuard, undo: UndoS
           const src = await guard.resolveExisting(targetInput);
           await guard.assertSubtreeSafe(src);
           const dst = await guard.resolveForWrite(destination);
+          const overwritten = await backupExisting(dst, 'copy', allow_no_backup);
           await mkdir(path.dirname(dst), { recursive: true });
           await cp(src, dst, { recursive });
-          return okJson({ status: 'ok', from: src, to: dst });
+          return okJson({ status: 'ok', from: src, to: dst, ...overwritten });
         }
         // move
         const src = await guard.resolveLinkLeaf(targetInput);
@@ -342,27 +374,29 @@ export function registerFsTools(server: McpServer, guard: PathGuard, undo: UndoS
           throw new AppError('ACCESS_DENIED', 'Cannot move an allowed root directory itself');
         }
         const dst = await guard.resolveForWrite(destination);
+        const overwritten = await backupExisting(dst, 'move', allow_no_backup);
         await mkdir(path.dirname(dst), { recursive: true });
         await rename(src, dst);
-        return okJson({ status: 'ok', from: src, to: dst });
+        return okJson({ status: 'ok', from: src, to: dst, ...overwritten });
       } catch (err) {
         return toErrorResult(err);
       }
-    }
+    })
   );
 
   // 8. undo_edit (list & restore automatic pre-edit/pre-delete backups)
   server.tool(
     'undo_edit',
-    'List or restore automatic backups saved before write_file, edit_file, or file delete operations (last 50 file changes up to 5MB each).',
+    'List or restore automatic backups saved before write_file, edit_file, delete, or a copy/move that overwrites (last 50 changes, files or folders up to 50MB each).',
     {
       action: z.enum(['list', 'restore']).default('list'),
       id: z.string().optional().describe('Specific backupId to restore (for action="restore")'),
       path: z.string().optional().describe('Optional file path to filter list or restore the latest backup for that file'),
       limit: z.number().int().min(1).max(50).optional().default(15),
+      allow_no_backup: z.boolean().optional().default(false).describe('Continue even if no backup can be saved (over 50MB / 5000 items). Ask the user first.'),
     },
     { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
-    async ({ action, id, path: pathInput, limit }) => {
+    async ({ action, id, path: pathInput, limit, allow_no_backup }) => undo.runExclusive(async () => {
       try {
         const resolvedFilter = pathInput?.trim() ? guard.resolve(pathInput) : undefined;
 
@@ -374,6 +408,7 @@ export function registerFsTools(server: McpServer, guard: PathGuard, undo: UndoS
               id: e.id,
               path: e.path,
               operation: e.operation,
+              kind: e.kind ?? 'file',
               existedBefore: e.existedBefore,
               bytes: e.bytes,
               timestamp: e.timestamp,
@@ -386,11 +421,14 @@ export function registerFsTools(server: McpServer, guard: PathGuard, undo: UndoS
           throw new AppError('NOT_FOUND', 'No matching backup found to restore');
         }
         const safeTarget = await guard.resolveForWrite(entry.path);
-        const snap = entry.existedBefore ? await undo.readSnapshot(entry) : null;
+        if (guard.isRoot(safeTarget)) {
+          throw new AppError('ACCESS_DENIED', 'Cannot replace an allowed root directory itself');
+        }
+        const snap = entry.existedBefore ? undo.snapshotPath(entry) : null;
         if (entry.existedBefore && !snap) {
           throw new AppError('NOT_FOUND', `Snapshot file missing for backup ${entry.id}`);
         }
-        const preRestoreBackup = await undo.captureBefore(safeTarget, 'restore');
+        const preRestoreBackup = await undo.captureBefore(safeTarget, 'restore', { allowNoBackup: allow_no_backup, keepId: entry.id });
         if (!entry.existedBefore) {
           await rm(safeTarget, { force: true });
           return okJson({
@@ -402,17 +440,23 @@ export function registerFsTools(server: McpServer, guard: PathGuard, undo: UndoS
           });
         }
         await mkdir(path.dirname(safeTarget), { recursive: true });
-        await writeFile(safeTarget, snap!);
+        // Folders are replaced as a whole; a plain file keeps its identity unless a folder took its place
+        const isDir = entry.kind === 'dir';
+        if (isDir || (existsSync(safeTarget) && (await stat(safeTarget)).isDirectory())) {
+          await rm(safeTarget, { recursive: true, force: true });
+        }
+        if (isDir) await cp(snap!, safeTarget, { recursive: true, verbatimSymlinks: true });
+        else await writeFile(safeTarget, await readFile(snap!));
         return okJson({
           status: 'restored',
           path: safeTarget,
-          bytes: snap!.length,
+          bytes: entry.bytes,
           backupId: entry.id,
           preRestoreBackupId: preRestoreBackup?.id,
         });
       } catch (err) {
         return toErrorResult(err);
       }
-    }
+    })
   );
 }

@@ -43,4 +43,36 @@ describe('ripgrep search engine', () => {
     expect(res.matches.some((m) => m.file.endsWith('app.ts'))).toBe(true);
     expect(res.matches.some((m) => m.file.endsWith('.env'))).toBe(false);
   });
+
+  it('searches a single file and explains a wrong directory', async () => {
+    const guard = new PathGuard([root]);
+    const file = path.join(root, 'src', 'app.ts');
+    const res = await grepFast(
+      { directory: file, pattern: 'NEEDLE_TOKEN', isRegex: false, caseSensitive: true, maxDepth: 5, maxResults: 50, contextLines: 0 },
+      guard
+    );
+    expect(res.matches.map((m) => m.line)).toEqual([2]);
+    await expect(findFilesFast({ directory: file, pattern: '*', maxDepth: 5, maxResults: 5 }, guard)).rejects.toThrow('Not a directory');
+  });
+
+  it('skips build folders even when a file pattern is given', async () => {
+    mkdirSync(path.join(root, 'dist'), { recursive: true });
+    writeFileSync(path.join(root, 'dist', 'out.ts'), '// NEEDLE_TOKEN\n');
+    const guard = new PathGuard([root]);
+    const found = await findFilesFast({ directory: root, pattern: '*.ts', maxDepth: 5, maxResults: 50 }, guard);
+    expect(found.files.map((f) => path.basename(f))).toEqual(['app.ts']);
+    const hits = await grepFast(
+      { directory: root, pattern: 'NEEDLE_TOKEN', isRegex: false, caseSensitive: true, filePattern: '*.ts', maxDepth: 5, maxResults: 50, contextLines: 0 },
+      guard
+    );
+    expect(hits.matches.map((m) => path.basename(m.file))).toEqual(['app.ts']);
+  });
+
+  it('reports truncation when blocked files use up the result budget', async () => {
+    mkdirSync(path.join(root, 'crowd'), { recursive: true });
+    for (let i = 0; i < 60; i++) writeFileSync(path.join(root, 'crowd', `${i}.pem`), 'x');
+    const res = await findFilesFast({ directory: path.join(root, 'crowd'), pattern: '*', maxDepth: 5, maxResults: 5 }, new PathGuard([root]));
+    expect(res.files).toEqual([]);
+    expect(res.truncated).toBe(true);
+  });
 });

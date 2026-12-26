@@ -9,12 +9,23 @@ A fast, clean-room **Model Context Protocol (MCP)** server written in TypeScript
 ## Why it is fast
 
 - **Native Ripgrep search (`@vscode/ripgrep`):** Multi-threaded Rust search for `find_files` and `grep`, automatically skipping `node_modules`, `.git`, `dist`, `target`, `build`, and enforcing denied-path filtering on every result.
-- **Antivirus-safe persistent PowerShell pool (Windows):** Keeps a clean `powershell.exe -NoLogo -NoProfile -Command -` REPL warm (no `-EncodedCommand`, no nested base64 decode — avoids AV false positives like Kaspersky) cutting PowerShell command latency from ~330 ms to ~30 ms.
+- **Antivirus-safe pre-started PowerShell (Windows):** Keeps a clean `powershell.exe -NoLogo -NoProfile -Command -` process ready (no `-EncodedCommand`, no nested base64 decode), cutting simple one-line commands from ~235 ms to ~75 ms. Each process runs exactly one command, so commands never share state or block each other; multi-line and parallel commands use a fresh process.
 - **Zero-Express stateless `node:http` transport:** Constant-time auth (`timingSafeEqual`) before body parsing, stateless Streamable HTTP + compact JSON responses by default (`MCP_STATELESS=true`, immune to `404` session drops across server restarts and parallel cloud workers), and automatic `gzip` compression.
 - **Batched & 1-shot tools to cut round-trips:** `project_overview` returns a 2-level tree, key doc previews (`AGENTS.md`/`README`/`package.json`), Git status/log, and matching agent memories in a single call; `read_files` reads up to 20 files in parallel; `edit_file` applies multiple exact edits atomically.
 - **Read-only Git inspection (`git_inspect`):** Inspect `status`, `diff`, `log`, `branch`, and `show` (`readOnlyHint: true`) without triggering destructive shell confirmations, while excluding `.env` files from diffs.
-- **Automatic pre-edit/pre-delete backups (`undo_edit`):** Automatically snapshots regular files (rolling 50-entry history outside your project repos, up to 5 MB/file) before `write_file`, `edit_file`, or `delete` so mistakes can be reverted in one call.
+- **Automatic pre-edit/pre-delete backups (`undo_edit`):** Automatically snapshots files and folders (rolling 50-entry history outside your project repos, files or folders up to 50 MB each) before `write_file`, `edit_file`, `delete`, or a `copy`/`move` that overwrites, so mistakes can be reverted in one call. If a backup is impossible the change is refused unless `allow_no_backup=true`.
 - **Optional native cross-agent memory reader (`agent_memory`):** Pure async Node.js read-only lookup across local AI coding agent notes (Antigravity, Claude Code, ZCode, Codex, DSH) with automatic secret redaction and 2FA file quarantine (~30–70 ms vs ~1.4–2.0 s via external shell scripts).
+
+### What's new in `v1.1.3`
+
+**Please update if you run an earlier version, especially behind a public tunnel.**
+
+- **Security:** a request for the path `//`, sent without any key, could crash the server. File tools can no longer modify `.git` folders, which allowed running programs through `git_inspect` with the shell disabled.
+- **`agent_memory` redaction** now covers `**Password:** x`, `Mật khẩu: x`, `DB_PASSWORD=x`, Markdown tables, and `?key=` URLs. Redaction is best effort: do not keep secrets in notes.
+- **`run_command`** no longer hangs on multi-line blocks, programs that read stdin, or parallel calls.
+- **Data safety:** parallel edits to one file no longer overwrite each other; deleted folders and overwritten copy/move destinations are backed up; non-UTF-8 files are never corrupted.
+- **Windows line endings:** `edit_file` matches multi-line targets in CRLF files and keeps their line endings.
+- **Also fixed:** `gzip` now applies to tool responses, `grep` accepts a single file, searches report when they were cut short, screenshots cover the full screen on scaled displays, and auto-start waits longer after logon.
 
 ### Reproducible Windows Benchmarks (`v1.1.2`)
 
@@ -25,7 +36,7 @@ Measured on **Intel Core i3-1220P · 16 GB RAM · Windows 10 · Node.js v24.19.0
 | Operation | Scope | Baseline (`p50`) | `local-mcp-gemini` (`p50`) | Speedup |
 |---|---|---:|---:|---:|
 | `read_files` (10 files) | 10 TS files (~100 KB total) | 145.2 ms *(10 sequential calls)* | **15.4 ms** *(1 parallel batch call)* | **9.4×** |
-| `run_command` (PowerShell)* | `Write-Output ok` | 219.6 ms *(cold PowerShell spawn)* | **31.7 ms** *(warm AV-safe REPL pool)* | **6.9×** |
+| `run_command` (PowerShell)\* \*\* | `Write-Output ok` | 219.6 ms *(cold PowerShell spawn)* | **31.7 ms** *(warm AV-safe REPL pool)* | **6.9×** |
 | `edit_file` (5 atomic edits) | 5 edits + auto `undo_edit` backup | 75.4 ms *(5 sequential edit calls)* | **16.0 ms** *(1 atomic batch + backup)* | **4.7×** |
 | `grep` (`"createPrismaClient"`) | 30 pkgs · 2,502 src + `.gitignore` caches | 275.4 ms *(pure JS walk, 16x async)* | **103.9 ms** *(Ripgrep, `.gitignore`-aware)* | **2.7×** |
 | `project_overview` (1-shot) | Tree + docs + Git status & log | 177.1 ms *(5 sequential MCP calls)* | **80.0 ms** *(1 parallel 1-shot call)* | **2.2×** |
@@ -46,6 +57,8 @@ Measured on **Intel Core i3-1220P · 16 GB RAM · Windows 10 · Node.js v24.19.0
 </details>
 
 *\*`run_command` is benchmarked with `MCP_ENABLE_SHELL=true` (HTTP mode disables shell execution by default for safety). Over real Internet tunnels (Gemini Web / Claude.ai / ChatGPT), batched tools like `read_files`, `edit_file`, and `project_overview` save 4–9 network round-trips per turn.*
+
+*\*\*In `v1.1.3`, `run_command` measures 73.9 ms vs 235.5 ms cold (3.2×): slower than the 31.7 ms above because every command now gets its own clean process, which is what fixes the hangs. The other results are similar or better.*
 
 **Reproduce on your machine** (auto-generates and cleans up the temporary monorepo fixture):
 
@@ -92,7 +105,7 @@ Also works with **Claude.ai** (Custom Connectors), **ChatGPT** (Developer Mode A
 
 ## Security
 
-- Strict `PathGuard` sandbox with symlink/junction and dangling-link escape checks.
+- Strict `PathGuard` sandbox with symlink/junction and dangling-link escape checks. `.git` folders are read-only for file tools.
 - **Global secret-file blocking (`MCP_BLOCK_SECRET_FILES=true`):** automatically blocks reading, grepping, and git-diffing `.env`, `.env.*`, `*.env`, `*.pem`, `*.key`, `*.p12`, `*.pfx`, and SSH private keys across all subdirectories (safe templates like `.env.example` remain readable).
 - Explicit `MCP_DENY_PATHS` blocking `.env`, SSH/cloud credentials, browser profiles, and agent config dirs.
 - `get_env_var` always blocks sensitive variable names (`MCP_*`, `*KEY*`, `*TOKEN*`, `*SECRET*`, `*PASSWORD*`, `*AUTH*`, etc.).

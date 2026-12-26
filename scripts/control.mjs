@@ -61,10 +61,23 @@ function isRunning(pid) {
   }
 }
 
+/** Windows reuses PIDs after a reboot, so a live PID alone does not prove it is our server. */
+function isOurServer(pid) {
+  if (!isRunning(pid)) return false;
+  const r = process.platform === 'win32'
+    ? spawnSync(
+        'powershell.exe',
+        ['-NoProfile', '-NonInteractive', '-Command', `[Console]::OutputEncoding = [Text.Encoding]::UTF8; (Get-CimInstance Win32_Process -Filter "ProcessId=${pid}").CommandLine`],
+        { encoding: 'utf-8', windowsHide: true, timeout: 15000 }
+      )
+    : spawnSync('ps', ['-p', String(pid), '-o', 'command='], { encoding: 'utf-8', timeout: 8000 });
+  return (r.stdout || '').toLowerCase().includes(ENTRY.toLowerCase());
+}
+
 function findProjectPids(port) {
   const pids = new Set();
   const tracked = readPid();
-  if (tracked && isRunning(tracked)) pids.add(tracked);
+  if (tracked && isOurServer(tracked)) pids.add(tracked);
 
   if (process.platform === 'win32') {
     const ps = spawnSync(
@@ -76,17 +89,7 @@ function findProjectPids(port) {
       { encoding: 'utf-8', windowsHide: true, timeout: 8000 }
     );
     const owner = Number((ps.stdout || '').trim());
-    if (Number.isInteger(owner) && owner > 0 && owner !== process.pid) {
-      const cmd = spawnSync(
-        'powershell.exe',
-        [
-          '-NoProfile', '-NonInteractive', '-Command',
-          `(Get-CimInstance Win32_Process -Filter "ProcessId=${owner}").CommandLine`,
-        ],
-        { encoding: 'utf-8', windowsHide: true, timeout: 8000 }
-      );
-      if ((cmd.stdout || '').toLowerCase().includes('dist\\cli.js')) pids.add(owner);
-    }
+    if (Number.isInteger(owner) && owner > 0 && owner !== process.pid && isOurServer(owner)) pids.add(owner);
   }
   pids.delete(process.pid);
   return [...pids];
@@ -94,7 +97,7 @@ function findProjectPids(port) {
 
 function startServerOnly() {
   const existing = readPid();
-  if (existing && isRunning(existing)) {
+  if (existing && isOurServer(existing)) {
     log(`[OK] Server already running (PID: ${existing})`);
     return true;
   }
@@ -204,7 +207,8 @@ switch (action) {
   case 'start': {
     log('=== START LOCAL-MCP-GEMINI + TAILSCALE FUNNEL ===');
     if (!startServerOnly()) process.exit(1);
-    const okLocal = await waitHealth(`http://127.0.0.1:${port}/health`, 25, 400);
+    // Right after logon the disk is busy and Node can need well over 10 seconds to start
+    const okLocal = await waitHealth(`http://127.0.0.1:${port}/health`, isBoot ? 225 : 50, 400);
     if (!okLocal) {
       log('[ERROR] Local server failed health check. Check server.log.');
       process.exit(1);

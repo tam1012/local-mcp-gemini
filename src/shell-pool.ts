@@ -1,4 +1,3 @@
-import { randomBytes } from 'node:crypto';
 import { spawn, type ChildProcess } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import path from 'node:path';
@@ -48,8 +47,8 @@ export function resolveWindowsPowerShell(): string {
   return existsSync(full) ? full : 'powershell.exe';
 }
 
-/** Quick heuristic to avoid sending clearly unclosed quotes/braces into a persistent REPL. */
-function looksBalancedForRepl(cmd: string): boolean {
+/** Quick heuristic: only clearly balanced quotes/braces may go to a warm worker. */
+function looksBalanced(cmd: string): boolean {
   let inSingle = false;
   let inDouble = false;
   let braces = 0;
@@ -79,89 +78,138 @@ function looksBalancedForRepl(cmd: string): boolean {
   return !inSingle && !inDouble && braces === 0 && parens === 0;
 }
 
-interface ActiveJob {
-  id: string;
-  outMark: string;
-  errMark: string;
-  outBuf: string;
-  errBuf: string;
-  outDone: boolean;
-  errDone: boolean;
-  exitCode: number;
-  maxBytes: number;
-  truncated: boolean;
-  timedOut: boolean;
-  timer?: NodeJS.Timeout;
-  resolve: (res: ExecResult) => void;
+/**
+ * A warm worker receives its whole script as ONE line, so anything that can swallow the rest of
+ * that line (comments, --%, trailing operators) or needs several lines goes to a fresh process.
+ */
+function fitsWarmWorker(cmd: string): boolean {
+  const c = cmd.trim();
+  return !/[\r\n#]/.test(c) && !c.includes('--%') && !/[`|&,]$/.test(c) && looksBalanced(c);
 }
 
-/**
- * Clean, Antivirus-safe persistent Windows PowerShell REPL worker.
- * Launches plain `powershell.exe -NoLogo -NoProfile -Command -` (NO -EncodedCommand,
- * NO FromBase64String, NO -ExecutionPolicy Bypass), giving ~15-25ms command latency
- * instead of ~210-330ms cold starts.
- */
-class PersistentPowerShellWorker {
-  private child: ChildProcess;
-  private ready = false;
-  private readyPromise: Promise<void>;
-  private active: ActiveJob | null = null;
-  private dead = false;
-  private initBuf = '';
+const PS_PROLOGUE = [
+  "$ProgressPreference = 'SilentlyContinue'",
+  '[Console]::OutputEncoding = [System.Text.Encoding]::UTF8',
+  '$OutputEncoding = [System.Text.Encoding]::UTF8',
+];
 
-  constructor(private readonly exe: string) {
+/**
+ * Run `command` inside a block piped to Out-Default (so formatted tables are flushed before exit),
+ * then exit with the native exit code, or 1 when the last statement failed.
+ */
+function wrapPowerShell(command: string, sep: string): string {
+  return [
+    '$global:LASTEXITCODE = 0; $script:__lmcp_ok = $true; . {',
+    command,
+    '; $script:__lmcp_ok = $?',
+    '} | Out-Default; if ($global:LASTEXITCODE -is [int] -and $global:LASTEXITCODE -ne 0) { exit $global:LASTEXITCODE } elseif (-not $script:__lmcp_ok) { exit 1 } else { exit 0 }',
+  ].join(sep);
+}
+
+/** Collect output of a running child until it closes, enforcing the timeout and output cap. */
+function collectChild(child: ChildProcess, timeoutMs: number, maxOutputBytes: number): Promise<ExecResult> {
+  return new Promise<ExecResult>((resolve) => {
+    const outChunks: Buffer[] = [];
+    const errChunks: Buffer[] = [];
+    let outSize = 0;
+    let errSize = 0;
+    let timedOut = false;
+    let truncated = false;
+    let spawnErr: string | undefined;
+    let settled = false;
+
+    const collect = (bufs: Buffer[], isOut: boolean) => (data: Buffer) => {
+      if (settled) return;
+      const cur = isOut ? outSize : errSize;
+      const room = maxOutputBytes - cur;
+      if (room > 0) bufs.push(room >= data.length ? data : data.subarray(0, room));
+      if (isOut) outSize += data.length;
+      else errSize += data.length;
+      if ((isOut ? outSize : errSize) > maxOutputBytes && !truncated) {
+        truncated = true;
+        killProcessTree(child);
+        setTimeout(() => finish(null), 2_000).unref();
+      }
+    };
+
+    child.stdout!.on('data', collect(outChunks, true));
+    child.stderr!.on('data', collect(errChunks, false));
+
+    const timer = setTimeout(() => {
+      timedOut = true;
+      killProcessTree(child);
+      setTimeout(() => finish(null), 2_000).unref();
+    }, timeoutMs);
+
+    const finish = (code: number | null) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      const killed = timedOut || truncated;
+      resolve({
+        stdout: Buffer.concat(outChunks).toString('utf-8').replace(/\r\n/g, '\n'),
+        stderr: Buffer.concat(errChunks).toString('utf-8').replace(/\r\n/g, '\n'),
+        exitCode: spawnErr || killed ? null : code,
+        timedOut,
+        truncated,
+        error: spawnErr ?? (truncated ? `Output exceeded ${maxOutputBytes} bytes` : undefined),
+      });
+    };
+
+    child.on('error', (err) => {
+      spawnErr = err.message;
+      finish(null);
+    });
+    child.on('close', finish);
+    // A background program started by the command can keep the pipes open long after the command
+    // itself finished; don't wait for it.
+    child.on('exit', (code) => setTimeout(() => finish(code), 1_000).unref());
+  });
+}
+
+const READY_MARK = '__LMCP_READY__';
+const RUN_MARK = '__LMCP_RUN__';
+
+/**
+ * Antivirus-safe pre-started Windows PowerShell (plain `-Command -`, NO -EncodedCommand,
+ * NO base64, NO -ExecutionPolicy Bypass). Each worker runs exactly one command and exits, so
+ * commands never share state, never overlap, and stdin is closed: programs that read stdin
+ * (ssh, node, python...) see end-of-file instead of hanging.
+ */
+class WarmPowerShellWorker {
+  private readonly child: ChildProcess;
+  ready = false;
+  private dead = false;
+
+  constructor(exe: string) {
     this.child = spawn(exe, ['-NoLogo', '-NoProfile', '-Command', '-'], {
       stdio: ['pipe', 'pipe', 'pipe'],
       windowsHide: true,
     });
-    this.unrefIdle();
-
-    this.readyPromise = new Promise<void>((resolveReady) => {
-      const onReadyData = (chunk: Buffer) => {
-        if (this.ready) return;
-        this.initBuf += chunk.toString('utf-8');
-        const mark = '__LMCP_READY__';
-        const idx = this.initBuf.indexOf(mark);
-        if (idx >= 0) {
-          this.ready = true;
-          this.initBuf = '';
-          this.child.stdout!.off('data', onReadyData);
-          this.attachStreamHandlers();
-          resolveReady();
-        }
-      };
-      this.child.stdout!.on('data', onReadyData);
-      this.child.once('exit', () => {
-        this.dead = true;
-        if (!this.ready) resolveReady();
-      });
-      this.child.once('error', () => {
-        this.dead = true;
-        if (!this.ready) resolveReady();
-      });
-    });
-
+    this.setRef(false);
+    let initBuf = '';
+    const onData = (chunk: Buffer) => {
+      initBuf += chunk.toString('utf-8');
+      if (!initBuf.includes(READY_MARK)) return;
+      this.child.stdout!.off('data', onData);
+      this.child.stdout!.pause();
+      this.ready = true;
+    };
+    this.child.stdout!.on('data', onData);
+    this.child.once('exit', () => { this.dead = true; });
+    this.child.once('error', () => { this.dead = true; });
     this.child.stdin!.on('error', () => { this.dead = true; });
     this.child.stdin!.write(
-      [
-        "$ProgressPreference = 'SilentlyContinue'",
-        '[Console]::InputEncoding = [System.Text.Encoding]::UTF8',
-        '[Console]::OutputEncoding = [System.Text.Encoding]::UTF8',
-        '$OutputEncoding = [System.Text.Encoding]::UTF8',
-        '[Console]::Out.WriteLine("__LMCP_READY__")',
-      ].join('\r\n') + '\r\n'
+      ['[Console]::InputEncoding = [System.Text.Encoding]::UTF8', ...PS_PROLOGUE, `[Console]::Out.WriteLine("${READY_MARK}")`].join('\r\n') + '\r\n'
     );
   }
 
-  private unrefIdle(): void {
+  /** An idle worker must not keep the Node process alive. */
+  private setRef(busy: boolean): void {
     for (const h of [this.child, this.child.stdin, this.child.stdout, this.child.stderr]) {
-      (h as unknown as { unref?: () => void } | null)?.unref?.();
-    }
-  }
-
-  private refBusy(): void {
-    for (const h of [this.child, this.child.stdin, this.child.stdout, this.child.stderr]) {
-      (h as unknown as { ref?: () => void } | null)?.ref?.();
+      const handle = h as unknown as { ref?: () => void; unref?: () => void } | null;
+      if (busy) handle?.ref?.();
+      else handle?.unref?.();
     }
   }
 
@@ -169,169 +217,18 @@ class PersistentPowerShellWorker {
     return !this.dead && this.child.exitCode === null && !this.child.killed;
   }
 
-  get isBusy(): boolean {
-    return this.active !== null;
-  }
-
-  private attachStreamHandlers(): void {
-    this.child.stdout!.on('data', (chunk: Buffer) => {
-      const job = this.active;
-      if (!job || job.outDone) return;
-      job.outBuf += chunk.toString('utf-8');
-      const idx = job.outBuf.indexOf(job.outMark);
-      if (idx >= 0) {
-        const after = job.outBuf.slice(idx + job.outMark.length);
-        const nl = after.indexOf('\n');
-        if (nl < 0) return; // wait for exit code line end
-        const codeStr = after.slice(0, nl).trim();
-        job.exitCode = /^\-?\d+$/.test(codeStr) ? Number(codeStr) : 0;
-        job.outBuf = job.outBuf.slice(0, idx);
-        if (Buffer.byteLength(job.outBuf, 'utf-8') > job.maxBytes) {
-          job.outBuf = Buffer.from(job.outBuf, 'utf-8').subarray(0, job.maxBytes).toString('utf-8');
-          job.truncated = true;
-        }
-        job.outDone = true;
-        this.maybeFinishJob();
-      } else if (Buffer.byteLength(job.outBuf, 'utf-8') > job.maxBytes) {
-        job.truncated = true;
-        this.abortJobAndKill();
-      }
-    });
-
-    this.child.stderr!.on('data', (chunk: Buffer) => {
-      const job = this.active;
-      if (!job || job.errDone) return;
-      job.errBuf += chunk.toString('utf-8');
-      const idx = job.errBuf.indexOf(job.errMark);
-      if (idx >= 0) {
-        job.errBuf = job.errBuf.slice(0, idx);
-        job.errDone = true;
-        this.maybeFinishJob();
-      } else if (Buffer.byteLength(job.errBuf, 'utf-8') > job.maxBytes) {
-        job.truncated = true;
-        this.abortJobAndKill();
-      }
-    });
-
-    this.child.on('close', (code) => {
-      this.dead = true;
-      const job = this.active;
-      if (job) {
-        this.active = null;
-        if (job.timer) clearTimeout(job.timer);
-        const killed = job.timedOut || job.truncated;
-        job.resolve({
-          stdout: job.outBuf.replace(/\r\n/g, '\n'),
-          stderr: job.errBuf.replace(/\r\n/g, '\n'),
-          exitCode: killed ? null : (code ?? job.exitCode),
-          timedOut: job.timedOut,
-          truncated: job.truncated,
-          error: job.truncated ? `Output exceeded ${job.maxBytes} bytes` : undefined,
-        });
-      }
-    });
-  }
-
-  private maybeFinishJob(): void {
-    const job = this.active;
-    if (!job || !job.outDone || !job.errDone) return;
-    this.active = null;
-    if (job.timer) clearTimeout(job.timer);
-    this.unrefIdle();
-    job.resolve({
-      stdout: job.outBuf.replace(/\r\n/g, '\n'),
-      stderr: job.errBuf.replace(/\r\n/g, '\n'),
-      exitCode: job.exitCode,
-      timedOut: false,
-      truncated: job.truncated,
-    });
-  }
-
-  private abortJobAndKill(): void {
-    this.dead = true;
-    killProcessTree(this.child);
-    // Fallback force resolve if child takes too long to close pipes
-    const job = this.active;
-    if (job) {
-      setTimeout(() => {
-        if (this.active === job) {
-          this.active = null;
-          if (job.timer) clearTimeout(job.timer);
-          this.child.stdout?.destroy();
-          this.child.stderr?.destroy();
-          job.resolve({
-            stdout: job.outBuf.replace(/\r\n/g, '\n'),
-            stderr: job.errBuf.replace(/\r\n/g, '\n'),
-            exitCode: null,
-            timedOut: job.timedOut,
-            truncated: job.truncated,
-            error: job.truncated ? `Output exceeded ${job.maxBytes} bytes` : undefined,
-          });
-        }
-      }, 800).unref();
-    }
-  }
-
-  async run(command: string, cwd: string, timeoutMs: number, maxBytes: number): Promise<ExecResult> {
-    await this.readyPromise;
-    if (!this.isAlive) {
-      return { stdout: '', stderr: '', exitCode: null, timedOut: false, truncated: false, error: 'PowerShell worker exited before ready' };
-    }
-    const id = randomBytes(6).toString('hex');
-    const outMark = `__LMCP_OUT_${id}__:`;
-    const errMark = `__LMCP_ERR_${id}__`;
+  /** Returns null when PowerShell never started the command (parse error / dead worker). */
+  async run(command: string, cwd: string, timeoutMs: number, maxBytes: number): Promise<ExecResult | null> {
+    this.setRef(true);
+    const done = collectChild(this.child, timeoutMs, maxBytes + READY_MARK.length + RUN_MARK.length);
     const cwdLit = `'${cwd.replace(/'/g, "''")}'`;
-
-    this.refBusy();
-    return new Promise<ExecResult>((resolve) => {
-      const job: ActiveJob = {
-        id,
-        outMark,
-        errMark,
-        outBuf: '',
-        errBuf: '',
-        outDone: false,
-        errDone: false,
-        exitCode: 0,
-        maxBytes,
-        truncated: false,
-        timedOut: false,
-        resolve,
-      };
-      job.timer = setTimeout(() => {
-        job.timedOut = true;
-        this.abortJobAndKill();
-      }, timeoutMs);
-      this.active = job;
-
-      const payload = [
-        '$global:LASTEXITCODE = 0',
-        '$Error.Clear()',
-        `[Environment]::CurrentDirectory = ${cwdLit}`,
-        'Set-Location -LiteralPath ([Environment]::CurrentDirectory)',
-        command.replace(/\r?\n/g, '\r\n'),
-        '$__lmcp_ok = $?',
-        '$__lmcp_ec = if ($global:LASTEXITCODE -is [int] -and $global:LASTEXITCODE -ne 0) { $global:LASTEXITCODE } elseif (-not $__lmcp_ok) { 1 } else { 0 }',
-        `[Console]::Error.WriteLine("${errMark}")`,
-        `[Console]::Out.WriteLine("${outMark}$__lmcp_ec")`,
-      ].join('\r\n') + '\r\n';
-
-      try {
-        this.child.stdin!.write(payload);
-      } catch (err) {
-        this.dead = true;
-        this.active = null;
-        if (job.timer) clearTimeout(job.timer);
-        resolve({
-          stdout: '',
-          stderr: '',
-          exitCode: null,
-          timedOut: false,
-          truncated: false,
-          error: (err as Error).message,
-        });
-      }
-    });
+    this.child.stdin!.end(
+      `[Console]::Out.Write("${RUN_MARK}"); [Environment]::CurrentDirectory = ${cwdLit}; Set-Location -LiteralPath ([Environment]::CurrentDirectory); ${wrapPowerShell(command.trim(), ' ')}\r\n`
+    );
+    const res = await done;
+    const idx = res.stdout.indexOf(RUN_MARK);
+    if (idx < 0) return res.timedOut || res.truncated ? res : null;
+    return { ...res, stdout: res.stdout.slice(idx + RUN_MARK.length) };
   }
 
   dispose(): void {
@@ -341,18 +238,19 @@ class PersistentPowerShellWorker {
 }
 
 export class ShellExecutor {
-  private readonly workers: PersistentPowerShellWorker[] = [];
+  private readonly workers: WarmPowerShellWorker[] = [];
   private readonly psExe: string;
+  private disposed = false;
 
   constructor(private readonly poolSize: number) {
     this.psExe = resolveWindowsPowerShell();
   }
 
   warmup(): void {
-    if (!IS_WIN || this.poolSize <= 0) return;
+    if (!IS_WIN || this.poolSize <= 0 || this.disposed) return;
     this.prune();
     while (this.workers.length < this.poolSize) {
-      this.workers.push(new PersistentPowerShellWorker(this.psExe));
+      this.workers.push(new WarmPowerShellWorker(this.psExe));
     }
   }
 
@@ -362,16 +260,12 @@ export class ShellExecutor {
     }
   }
 
-  private acquireWorker(): PersistentPowerShellWorker | undefined {
-    this.prune();
-    const idle = this.workers.find((w) => w.isAlive && !w.isBusy);
-    if (idle) return idle;
-    if (this.poolSize > 0) {
-      const created = new PersistentPowerShellWorker(this.psExe);
-      this.workers.push(created);
-      return created;
-    }
-    return undefined;
+  /** Take a ready worker out of the pool (never shared) and start its replacement. */
+  private takeWorker(): WarmPowerShellWorker | undefined {
+    const idx = this.workers.findIndex((w) => w.isAlive && w.ready);
+    const taken = idx >= 0 ? this.workers.splice(idx, 1)[0] : undefined;
+    this.warmup();
+    return taken;
   }
 
   async run(command: string, opts: ExecOptions): Promise<ExecResult> {
@@ -379,15 +273,11 @@ export class ShellExecutor {
     const effective: ShellChoice =
       choice === 'default' ? (IS_WIN ? 'powershell' : 'bash') : choice;
 
-    // Fast path: persistent Antivirus-safe PowerShell REPL on Windows
-    if (IS_WIN && effective === 'powershell' && this.poolSize > 0 && looksBalancedForRepl(command)) {
-      const worker = this.acquireWorker();
-      if (worker) {
-        const res = await worker.run(command, opts.cwd, opts.timeoutMs, opts.maxOutputBytes);
-        // Keep pool topped up asynchronously after command completes
-        if (!worker.isAlive) setImmediate(() => this.warmup());
-        return res;
-      }
+    // Fast path: hand simple one-line commands to a pre-started PowerShell. When none is ready
+    // (parallel calls), or it could not parse the command, use a fresh process instead.
+    if (IS_WIN && effective === 'powershell' && fitsWarmWorker(command)) {
+      const res = await this.takeWorker()?.run(command, opts.cwd, opts.timeoutMs, opts.maxOutputBytes);
+      if (res) return res;
     }
 
     return this.runCold(command, effective, opts);
@@ -404,7 +294,7 @@ export class ShellExecutor {
         '-NoProfile',
         '-NonInteractive',
         '-Command',
-        `[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; $ProgressPreference = 'SilentlyContinue'; ${command}`,
+        `${PS_PROLOGUE.join('; ')}; ${wrapPowerShell(command, '\n')}`,
       ];
     } else if (shell === 'pwsh') {
       file = IS_WIN ? 'pwsh.exe' : 'pwsh';
@@ -443,60 +333,12 @@ export class ShellExecutor {
         resolve({ stdout: '', stderr: '', exitCode: null, timedOut: false, truncated: false, error: (err as Error).message });
         return;
       }
-
-      const outChunks: Buffer[] = [];
-      const errChunks: Buffer[] = [];
-      let outSize = 0;
-      let errSize = 0;
-      let timedOut = false;
-      let truncated = false;
-      let spawnErr: string | undefined;
-      let settled = false;
-
-      const collect = (bufs: Buffer[], isOut: boolean) => (data: Buffer) => {
-        const cur = isOut ? outSize : errSize;
-        const room = maxOutputBytes - cur;
-        if (room > 0) bufs.push(room >= data.length ? data : data.subarray(0, room));
-        if (isOut) outSize += data.length;
-        else errSize += data.length;
-        if ((isOut ? outSize : errSize) > maxOutputBytes && !truncated) {
-          truncated = true;
-          killProcessTree(child);
-        }
-      };
-
-      child.stdout!.on('data', collect(outChunks, true));
-      child.stderr!.on('data', collect(errChunks, false));
-
-      const timer = setTimeout(() => {
-        timedOut = true;
-        killProcessTree(child);
-      }, timeoutMs);
-
-      const finish = (code: number | null) => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(timer);
-        const killed = timedOut || truncated;
-        resolve({
-          stdout: Buffer.concat(outChunks).toString('utf-8').replace(/\r\n/g, '\n'),
-          stderr: Buffer.concat(errChunks).toString('utf-8').replace(/\r\n/g, '\n'),
-          exitCode: spawnErr || killed ? null : code,
-          timedOut,
-          truncated,
-          error: spawnErr ?? (truncated ? `Output exceeded ${maxOutputBytes} bytes` : undefined),
-        });
-      };
-
-      child.on('error', (err) => {
-        spawnErr = err.message;
-        finish(null);
-      });
-      child.on('close', finish);
+      collectChild(child, timeoutMs, maxOutputBytes).then(resolve);
     });
   }
 
   dispose(): void {
+    this.disposed = true;
     for (const w of this.workers.splice(0)) w.dispose();
   }
 }

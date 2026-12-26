@@ -25,7 +25,7 @@ async function runGitReadOnly(
 ) {
   return shell.spawnProcess(
     gitExe(),
-    ['-C', repoDir, '-c', 'core.fsmonitor=false', '-c', 'diff.external=', '--no-pager', ...gitArgs],
+    ['-C', repoDir, '-c', 'core.fsmonitor=false', '-c', 'diff.external=', '-c', 'safe.bareRepository=explicit', '--no-pager', ...gitArgs],
     repoDir,
     timeoutMs,
     maxBytes
@@ -130,13 +130,13 @@ export function registerProjectTools(
           if (rev?.trim()) args.push(rev.trim());
           if (safeRelFile) args.push('--', safeRelFile);
         } else if (action === 'show') {
-          args = ['show', '--no-color', '--no-ext-diff'];
+          args = ['show', '--no-color', '--no-ext-diff', '--no-textconv'];
           if (stat_only) args.push('--stat');
           args.push(rev?.trim() || 'HEAD');
           args.push('--', safeRelFile ?? '.', ...GIT_SECRET_EXCLUDES);
         } else {
           // diff
-          args = ['diff', '--no-color', '--no-ext-diff'];
+          args = ['diff', '--no-color', '--no-ext-diff', '--no-textconv'];
           if (staged) args.push('--cached');
           if (stat_only) args.push('--stat');
           args.push('--', safeRelFile ?? '.', ...GIT_SECRET_EXCLUDES);

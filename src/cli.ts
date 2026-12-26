@@ -53,7 +53,7 @@ async function main(): Promise<void> {
   const { startHttpServer } = await import('./http-server.js');
   await startHttpServer({ config, createMcpServer: bundle.createMcpServer });
 
-  // Warm up persistent PowerShell worker asynchronously after port is already listening
+  // Pre-start the PowerShell worker asynchronously after port is already listening
   if (config.enableShell && config.shellPoolSize > 0) {
     setTimeout(() => bundle.shell.warmup(), 500).unref();
   }

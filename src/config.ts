@@ -27,7 +27,7 @@ export interface AppConfig {
 }
 
 export const SERVER_NAME = 'local-mcp-gemini';
-export const SERVER_VERSION = '1.1.2';
+export const SERVER_VERSION = '1.1.3';
 
 export const HELP_TEXT = `local-mcp-gemini v${SERVER_VERSION} — Fast local MCP server
 
@@ -47,7 +47,7 @@ Options:
   --disable-shell                Disable run_command
   --disable-screenshot           Disable screenshot
   --enable-agent-memory          Enable read-only cross-agent memory tool
-  --shell-pool <n>               Persistent PowerShell workers on Windows (default: 1, 0=off)
+  --shell-pool <n>               Pre-started PowerShell workers on Windows (default: 1, 0=off)
   --json-response                Return compact JSON instead of SSE (default: true)
   --sse-response                 Use SSE framing for Streamable HTTP POST responses
   --stateless / --stateful       Stateless HTTP (default: true when JSON response is on)

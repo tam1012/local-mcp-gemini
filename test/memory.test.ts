@@ -46,4 +46,39 @@ describe('native cross-agent memory reader', () => {
     const rejected = (await queryAgentMemory({ mode: 'Read', memoryPath: path.join(fakeHome, 'other.md'), homeDir: fakeHome })) as any[];
     expect(rejected[0].status).toBe('rejected');
   });
+
+  it.each([
+    '**Password:** Dummy123',
+    'Password: `Dummy123`',
+    'Mật khẩu: Dummy123',
+    'Mật khẩu (root VPS): Dummy123',
+    'mat khau = Dummy123',
+    'pass: Dummy123',
+    'mk: Dummy123',
+    'PIN: Dummy123',
+    'password là Dummy123',
+    '| password | Dummy123 |',
+    '| User | Password |\n|---|---|\n| admin | Dummy123 |',
+    '| User | Password |\r\n|---|---|\r\n| admin | Dummy123 |\r\n',
+    '`API_KEY`: Dummy123',
+    'MCP_URL_API_KEY=Dummy123',
+    'DB_PASSWORD="Dummy123"',
+    'https://host.example/mcp?key=Dummy123',
+  ])('redacts %j', (note) => {
+    expect(sanitizeMemoryText(note)).not.toContain('Dummy123');
+  });
+
+  it('redacts spaced app passwords but keeps ordinary notes readable', () => {
+    expect(sanitizeMemoryText('Mật khẩu ứng dụng: abcd efgh ijkl mnop')).not.toMatch(/abcd|mnop/);
+    for (const note of ['Test pass: 14/14', '| Cổng | 8123 |', 'Khởi động lại: pm2 restart app', 'Max tokens: 4096']) {
+      expect(sanitizeMemoryText(note)).toBe(note);
+    }
+  });
+
+  it('never leaks a table password through search snippets', async () => {
+    writeFileSync(path.join(path.dirname(safeNote), 'accounts.md'), '| User | Password |\n|---|---|\n| zebra | Dummy123 |\n');
+    const hits = (await queryAgentMemory({ mode: 'Search', query: 'zebra', homeDir: fakeHome, all: true })) as any[];
+    expect(hits[0].snippet).toContain('zebra');
+    expect(hits[0].snippet).not.toContain('Dummy123');
+  });
 });

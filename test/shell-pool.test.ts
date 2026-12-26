@@ -55,6 +55,63 @@ describe.skipIf(process.platform !== 'win32')('Persistent Windows PowerShell poo
     expect(trunc.truncated).toBe(true);
   });
 
+  const opts = (extra = {}) => ({ cwd: tmp, timeoutMs: 10_000, maxOutputBytes: 1_048_576, ...extra });
+
+  it('answers every command when several run at once', async () => {
+    const res = await Promise.all(['AAA', 'BBB', 'CCC'].map((w) => executor.run(`Write-Output ${w}`, opts())));
+    expect(res.map((r) => r.stdout.trim())).toEqual(['AAA', 'BBB', 'CCC']);
+    expect(res.every((r) => r.exitCode === 0 && r.stderr === '')).toBe(true);
+  });
+
+  it('runs multi-line blocks and here-strings', async () => {
+    const res = await Promise.all([
+      executor.run('if ($false) {\n  "a"\n}\nelse {\n\n  "b"\n}', opts()),
+      executor.run('foreach ($i in 1..2) {\n  "i=$i" # comment\n}\n"done"', opts()),
+      executor.run('@"\nhere "quoted" text\n"@', opts()),
+    ]);
+    expect(res.map((r) => r.stdout.trim())).toEqual(['b', 'i=1\ni=2\ndone', 'here "quoted" text']);
+  });
+
+  /** Wait until a pre-started worker is ready, so the fast path is really exercised. */
+  const warm = async () => {
+    const pool = executor as unknown as { workers: Array<{ ready: boolean }>; warmup(): void };
+    pool.warmup();
+    await expect.poll(() => pool.workers.some((w) => w.ready), { timeout: 8_000 }).toBe(true);
+  };
+
+  it('gives programs that read stdin an end-of-file instead of hanging', async () => {
+    await warm();
+    const r = await executor.run(`node -e "process.stdin.on('data',()=>{});process.stdin.on('end',()=>console.log('EOF'))"`, opts());
+    expect(r.stdout.trim()).toBe('EOF');
+  });
+
+  it('keeps table output and does not leak state between commands', async () => {
+    await warm();
+    const table = await executor.run('$leak = 5; $env:LEAK = "1"; Get-Item . | Select-Object Name, Attributes', opts());
+    expect(table.stdout).toContain(path.basename(tmp));
+    await warm();
+    expect((await executor.run('"[$leak$env:LEAK]"', opts())).stdout.trim()).toBe('[]');
+  });
+
+  it.each([
+    ['throw "x"', 1],
+    ['Get-Item C:\\does-not-exist', 1],
+    ['if (1)', 1],
+    ['cmd /c exit 5', 5],
+    ['cmd /c exit 5\n', 5],
+    ['Write-Output "a" # note', 0],
+  ])('reports the right exit code for %j', async (cmd, code) => {
+    await warm();
+    expect((await executor.run(cmd, opts())).exitCode).toBe(code);
+  });
+
+  it('returns promptly when a command leaves a background program running', async () => {
+    const started = Date.now();
+    const r = await executor.run('Start-Process -NoNewWindow node -ArgumentList "-e","setTimeout(()=>{},9000)"; "started"', opts({ timeoutMs: 20_000, cwd: os.tmpdir() }));
+    expect(r.stdout.trim()).toBe('started');
+    expect(Date.now() - started).toBeLessThan(7_000);
+  });
+
   it('supports cmd shell directly', async () => {
     const r = await executor.run('echo hello-cmd', { cwd: tmp, shell: 'cmd', timeoutMs: 10_000, maxOutputBytes: 65536 });
     expect(r.exitCode).toBe(0);

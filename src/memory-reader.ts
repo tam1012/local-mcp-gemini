@@ -46,8 +46,45 @@ const REDACTION_RULES: Array<[RegExp, string]> = [
   [/\b(?:sk|pk|ghp|gho|ghs|github_pat|xox[abprs])[-_][A-Za-z0-9_-]{8,}/g, '[REDACTED:API_KEY]'],
 ];
 
+// Hand-written notes label secrets in many ways: **Password:** x, Mật khẩu (root): x, | pass | x |, DB_PASSWORD=x
+const DECOR = '[ \\t*_`"\'()\\[\\]]{0,6}';
+const PASSWORD_WORDS = 'password|passwd|passcode|passphrase|pwd|mật[ _-]?khẩu|mat[ _-]?khau';
+const TOKEN_WORDS = 'api[ _-]?key|secret[ _-]?key|client[ _-]?secret|access[ _-]?token|refresh[ _-]?token|secret|token|credential';
+const SHORT_WORDS = 'pass|mk|pin|otp'; // ambiguous, so matched as whole words only
+const WORD_START = '(?<![\\p{L}\\p{N}_-])';
+// Google app passwords are four groups of four letters
+const VALUE = '(?:[a-z]{4} [a-z]{4} [a-z]{4} [a-z]{4}(?![a-z])|[^\\s|]+)';
+const LABEL_RULES: RegExp[] = [
+  `${WORD_START}([\\p{L}\\p{N}_-]*(?:${PASSWORD_WORDS})[^\\n:=|]{0,30}[:=]${DECOR})${VALUE}`,
+  `${WORD_START}([\\p{L}\\p{N}_-]*(?:${TOKEN_WORDS})${DECOR}[:=]${DECOR})${VALUE}`,
+  `${WORD_START}((?:[\\p{L}\\p{N}]+[_-])*(?:${SHORT_WORDS})${DECOR}[:=]${DECOR})(?!\\d+(?:/\\d+|%))${VALUE}`,
+  `${WORD_START}((?:${PASSWORD_WORDS}|${SHORT_WORDS})${DECOR}[ \\t](?:là|is)[ \\t]${DECOR})(?=[^\\s|]*[\\d!@#$%^&])${VALUE}`,
+  `(\\|${DECOR}(?:${PASSWORD_WORDS}|${TOKEN_WORDS}|${SHORT_WORDS})${DECOR}\\|[ \\t]*)[^|\\n]*[^|\\s]`,
+  '([?&](?:key|api_?key|token|access_token|sig|signature)=)[^\\s&"\'`)]+',
+].map((src) => new RegExp(src, 'giu'));
+
+const SECRET_COLUMN = new RegExp(`^${DECOR}(?:${PASSWORD_WORDS}|api[ _-]?key|secret|pass|mk|pin)${DECOR}$`, 'iu');
+
+/** Blank out whole columns such as "| User | Password |" in Markdown tables. */
+function redactTableColumns(text: string): string {
+  if (!text.includes('|')) return text;
+  const lines = text.split('\n');
+  for (let i = 0; i + 1 < lines.length; i++) {
+    if (!lines[i].includes('|') || !/^[\s|:-]*-[\s|:-]*$/.test(lines[i + 1]) || !lines[i + 1].includes('|')) continue;
+    const cols = lines[i].split('|').flatMap((cell, idx) => (SECRET_COLUMN.test(cell.trim()) ? [idx] : []));
+    if (!cols.length) continue;
+    for (let row = i + 2; row < lines.length && lines[row].includes('|'); row++) {
+      const cells = lines[row].split('|');
+      for (const c of cols) if (cells[c]?.trim()) cells[c] = ' [REDACTED:CREDENTIAL] ';
+      lines[row] = cells.join('|');
+    }
+  }
+  return lines.join('\n');
+}
+
 export function sanitizeMemoryText(text: string): string {
-  let out = text;
+  let out = redactTableColumns(text.normalize('NFC'));
+  for (const re of LABEL_RULES) out = out.replace(re, '$1[REDACTED:CREDENTIAL]');
   for (const [re, replacement] of REDACTION_RULES) {
     out = out.replace(re, replacement);
   }
@@ -480,6 +517,27 @@ async function resolveAllowedRead(
   return null;
 }
 
+/** First matching line of a note, with secrets removed. */
+function buildSnippet(raw: string, tokens: string[]): string {
+  // Redact the whole note first: a single line loses context such as table headers
+  const lines = sanitizeMemoryText(raw).split(/\r?\n/);
+  let snippet = '';
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    const low = trimmed.toLowerCase();
+    if (tokens.some((t) => low.includes(t))) {
+      snippet = trimmed.length > 240 ? trimmed.slice(0, 237) + '...' : trimmed;
+      break;
+    }
+  }
+  if (!snippet) {
+    const first = lines.find((l) => l.trim())?.trim() ?? '';
+    snippet = first.length > 240 ? first.slice(0, 237) + '...' : first;
+  }
+  return snippet;
+}
+
 export async function queryAgentMemory(opts: MemoryQueryOptions): Promise<unknown[]> {
   const home = opts.homeDir ?? os.homedir();
   const maxResults = Math.min(100, Math.max(1, opts.maxResults ?? 10));
@@ -573,7 +631,8 @@ export async function queryAgentMemory(opts: MemoryQueryOptions): Promise<unknow
     score: number;
     lastModified: string;
     quarantined: boolean;
-    snippet: string;
+    /** Note text, or null when quarantined. */
+    raw: string | null;
   }> = [];
 
   await Promise.all(
@@ -592,7 +651,7 @@ export async function queryAgentMemory(opts: MemoryQueryOptions): Promise<unknow
               score: 110 - sc.priority * 8,
               lastModified,
               quarantined: true,
-              snippet: '[QUARANTINED:SENSITIVE_MEMORY]',
+              raw: null,
             });
           }
           return;
@@ -624,22 +683,6 @@ export async function queryAgentMemory(opts: MemoryQueryOptions): Promise<unknow
         if (ageDays <= 14) score += 10;
         else if (ageDays <= 45) score += 5;
 
-        const lines = raw.split(/\r?\n/);
-        let snippet = '';
-        for (const line of lines) {
-          const trimmed = line.trim();
-          if (!trimmed) continue;
-          const low = trimmed.toLowerCase();
-          if (tokens.some((t) => low.includes(t))) {
-            snippet = trimmed.length > 240 ? trimmed.slice(0, 237) + '...' : trimmed;
-            break;
-          }
-        }
-        if (!snippet) {
-          const first = lines.find((l) => l.trim())?.trim() ?? '';
-          snippet = first.length > 240 ? first.slice(0, 237) + '...' : first;
-        }
-
         matches.push({
           store: sc.store,
           scope: sc.scope,
@@ -648,12 +691,16 @@ export async function queryAgentMemory(opts: MemoryQueryOptions): Promise<unknow
           score,
           lastModified,
           quarantined: false,
-          snippet: sanitizeMemoryText(snippet),
+          raw,
         });
       })
     )
   );
 
   matches.sort((a, b) => b.score - a.score || b.lastModified.localeCompare(a.lastModified));
-  return matches.slice(0, maxResults);
+  // Redaction is the expensive part, so only do it for the notes actually returned
+  return matches.slice(0, maxResults).map(({ raw, ...m }) => ({
+    ...m,
+    snippet: raw === null ? '[QUARANTINED:SENSITIVE_MEMORY]' : buildSnippet(raw, tokens),
+  }));
 }

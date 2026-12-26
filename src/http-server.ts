@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
-import { gzipSync } from 'node:zlib';
+import { gzip } from 'node:zlib';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import { SSEServerTransport } from '@modelcontextprotocol/sdk/server/sse.js';
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
@@ -23,24 +23,76 @@ interface SessionRecord {
   inFlight: number;
 }
 
-function sendJson(req: IncomingMessage, res: ServerResponse, status: number, payload: unknown): void {
+function sendJson(res: ServerResponse, status: number, payload: unknown): void {
   const raw = Buffer.from(JSON.stringify(payload), 'utf-8');
-  const acceptEnc = String(req.headers['accept-encoding'] ?? '');
-  if (raw.length > 1024 && acceptEnc.includes('gzip')) {
-    const gz = gzipSync(raw);
-    res.writeHead(status, {
-      'content-type': 'application/json; charset=utf-8',
-      'content-encoding': 'gzip',
-      'content-length': gz.length,
+  res.writeHead(status, {
+    'content-type': 'application/json; charset=utf-8',
+    'content-length': raw.length,
+  });
+  res.end(raw);
+}
+
+const GZIP_MIN_BYTES = 1024;
+
+/**
+ * Compress every JSON response (including the ones the MCP SDK writes) when the client accepts gzip.
+ * Other content types, such as SSE streams, pass through untouched.
+ */
+function enableGzip(req: IncomingMessage, res: ServerResponse): void {
+  if (!/\bgzip\b(?!\s*;\s*q=0(?:\.0+)?\s*(?:,|$))/i.test(String(req.headers['accept-encoding'] ?? ''))) return;
+
+  const writeHead = res.writeHead.bind(res) as (...args: unknown[]) => ServerResponse;
+  const write = res.write.bind(res) as (...args: unknown[]) => boolean;
+  const end = res.end.bind(res) as (...args: unknown[]) => ServerResponse;
+  const flushHeaders = res.flushHeaders.bind(res);
+  let held: { status: number; headers: Record<string, unknown>; chunks: Buffer[] } | undefined;
+
+  const hold = (chunk: unknown) => {
+    if (typeof chunk === 'string' || chunk instanceof Uint8Array) held!.chunks.push(Buffer.from(chunk as string));
+  };
+
+  res.writeHead = ((status: number, ...rest: unknown[]) => {
+    const headers = rest[rest.length - 1];
+    const type =
+      headers && typeof headers === 'object' && !Array.isArray(headers)
+        ? Object.entries(headers).find(([k]) => k.toLowerCase() === 'content-type')?.[1]
+        : undefined;
+    if (!String(type ?? '').startsWith('application/json')) return writeHead(status, ...rest);
+    held = { status, headers: { ...(headers as Record<string, unknown>) }, chunks: [] };
+    return res;
+  }) as typeof res.writeHead;
+
+  res.write = ((...args: unknown[]) => {
+    if (!held) return write(...args);
+    hold(args[0]);
+    return true;
+  }) as typeof res.write;
+
+  res.flushHeaders = () => {
+    if (!held) flushHeaders();
+  };
+
+  res.end = ((...args: unknown[]) => {
+    if (!held) return end(...args);
+    hold(args[0]);
+    const { status, headers, chunks } = held;
+    held = undefined;
+    const raw = Buffer.concat(chunks);
+    if (raw.length < GZIP_MIN_BYTES) {
+      writeHead(status, headers);
+      return end(raw);
+    }
+    gzip(raw, (err, packed) => {
+      if (!err) {
+        res.removeHeader('content-length');
+        for (const k of Object.keys(headers)) if (k.toLowerCase() === 'content-length') delete headers[k];
+        Object.assign(headers, { 'content-encoding': 'gzip', 'content-length': packed.length, vary: 'Accept-Encoding' });
+      }
+      writeHead(status, headers);
+      end(err ? raw : packed);
     });
-    res.end(gz);
-  } else {
-    res.writeHead(status, {
-      'content-type': 'application/json; charset=utf-8',
-      'content-length': raw.length,
-    });
-    res.end(raw);
-  }
+    return res;
+  }) as typeof res.end;
 }
 
 function readJsonBody(req: IncomingMessage): Promise<unknown> {
@@ -113,19 +165,21 @@ export function startHttpServer(runtime: HttpRuntime): Promise<Server> {
     sweepTimer.unref();
   }
 
-  const server = createServer(async (req, res) => {
+  const handle = async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
     const start = performance.now();
     setCors(res);
+    enableGzip(req, res);
 
     const method = (req.method ?? 'GET').toUpperCase();
     const rawUrl = req.url ?? '/';
-    const parsedUrl = new URL(rawUrl, 'http://localhost');
+    // Prefix instead of resolving: "//" is a valid request path but not a valid relative URL
+    const parsedUrl = new URL(rawUrl.startsWith('/') ? `http://localhost${rawUrl}` : rawUrl, 'http://localhost');
     const pathname = parsedUrl.pathname;
 
     if (config.logRequests) {
       res.on('finish', () => {
         console.error(
-          `[http] ${method} ${maskUrl(rawUrl)} -> ${res.statusCode} ${(performance.now() - start).toFixed(1)}ms`
+          `[http] ${method} ${maskUrl(rawUrl)} -> ${res.statusCode} ${(performance.now() - start).toFixed(1)}ms${res.getHeader('content-encoding') === 'gzip' ? ' gzip' : ''}`
         );
       });
     }
@@ -138,18 +192,18 @@ export function startHttpServer(runtime: HttpRuntime): Promise<Server> {
 
     // Unauthenticated health probe (never exposes config or keys)
     if (method === 'GET' && pathname === '/health') {
-      sendJson(req, res, 200, { status: 'ok', server: SERVER_NAME, version: SERVER_VERSION });
+      sendJson(res, 200, { status: 'ok', server: SERVER_NAME, version: SERVER_VERSION });
       return;
     }
 
     // Constant-time auth BEFORE parsing request body
     const authResult = auth.verify(req.headers.authorization, parsedUrl.searchParams.get('key'));
     if (authResult === 'missing') {
-      sendJson(req, res, 401, { error: 'Missing Authorization header or key parameter' });
+      sendJson(res, 401, { error: 'Missing Authorization header or key parameter' });
       return;
     }
     if (authResult === 'invalid') {
-      sendJson(req, res, 403, { error: 'Invalid API key' });
+      sendJson(res, 403, { error: 'Invalid API key' });
       return;
     }
 
@@ -202,7 +256,7 @@ export function startHttpServer(runtime: HttpRuntime): Promise<Server> {
         if (sid) {
           const rec = sessions.get(sid);
           if (!rec) {
-            sendJson(req, res, 404, {
+            sendJson(res, 404, {
               jsonrpc: '2.0',
               error: { code: -32001, message: 'Session not found or expired' },
               id: (body as any)?.id ?? null,
@@ -252,7 +306,7 @@ export function startHttpServer(runtime: HttpRuntime): Promise<Server> {
             res.end(JSON.stringify({ error: 'Method Not Allowed in stateless mode' }));
             return;
           }
-          sendJson(req, res, 200, {
+          sendJson(res, 200, {
             status: 'ok',
             server: SERVER_NAME,
             version: SERVER_VERSION,
@@ -265,7 +319,7 @@ export function startHttpServer(runtime: HttpRuntime): Promise<Server> {
         if (sid) {
           const rec = sessions.get(sid);
           if (!rec) {
-            sendJson(req, res, 404, { jsonrpc: '2.0', error: { code: -32001, message: 'Session not found' }, id: null });
+            sendJson(res, 404, { jsonrpc: '2.0', error: { code: -32001, message: 'Session not found' }, id: null });
             return;
           }
           rec.lastSeen = Date.now();
@@ -273,7 +327,7 @@ export function startHttpServer(runtime: HttpRuntime): Promise<Server> {
           rec.lastSeen = Date.now();
           return;
         }
-        sendJson(req, res, 200, {
+        sendJson(res, 200, {
           status: 'ok',
           server: SERVER_NAME,
           version: SERVER_VERSION,
@@ -286,7 +340,7 @@ export function startHttpServer(runtime: HttpRuntime): Promise<Server> {
       // Session termination DELETE
       if (method === 'DELETE' && (pathname === '/mcp' || pathname === '/' || pathname === '/sse')) {
         if (config.stateless) {
-          sendJson(req, res, 200, { status: 'closed', mode: 'stateless' });
+          sendJson(res, 200, { status: 'closed', mode: 'stateless' });
           return;
         }
         const sid = req.headers['mcp-session-id'] as string | undefined;
@@ -294,19 +348,28 @@ export function startHttpServer(runtime: HttpRuntime): Promise<Server> {
         if (rec && sid) {
           await rec.transport.handleRequest(req, res);
           closeSession(sid, 'client');
-          if (!res.headersSent) sendJson(req, res, 200, { status: 'closed' });
+          if (!res.headersSent) sendJson(res, 200, { status: 'closed' });
         } else {
-          sendJson(req, res, 404, { jsonrpc: '2.0', error: { code: -32001, message: 'Session not found' }, id: null });
+          sendJson(res, 404, { jsonrpc: '2.0', error: { code: -32001, message: 'Session not found' }, id: null });
         }
         return;
       }
 
-      sendJson(req, res, 404, { error: 'Not found' });
+      sendJson(res, 404, { error: 'Not found' });
     } catch (err) {
       if (!res.headersSent) {
-        sendJson(req, res, 500, { error: (err as Error).message || 'Internal server error' });
+        sendJson(res, 500, { error: (err as Error).message || 'Internal server error' });
       }
     }
+  };
+
+  // One bad request must never take the whole server down
+  const server = createServer((req, res) => {
+    handle(req, res).catch((err) => {
+      console.error(`[http] rejected malformed request: ${(err as Error).message}`);
+      if (res.headersSent) res.destroy();
+      else sendJson(res, 400, { error: 'Bad request' });
+    });
   });
 
   server.keepAliveTimeout = KEEP_ALIVE_MS;

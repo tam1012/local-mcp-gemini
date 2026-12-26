@@ -24,7 +24,7 @@ function buildInstructions(config: AppConfig, guard: PathGuard): string {
     `Local MCP server on ${process.platform} (${process.arch}).`,
     `Allowed roots: ${guard.roots.join(', ')}. All filesystem operations are strictly confined to these roots.`,
     `Use project_overview for a fast 1-call snapshot of a project folder, git_inspect for read-only Git checks, ripgrep-backed find_files/grep for search, and read_files/edit_file for batched reads and edits.`,
-    `write_file, edit_file, and file delete automatically save backups that can be restored with undo_edit.`,
+    `write_file, edit_file, delete, and overwriting copy/move automatically save backups that can be restored with undo_edit.`,
     config.enableShell
       ? `run_command defaults to ${process.platform === 'win32' ? 'powershell' : 'bash'} in ${guard.roots[0]}.`
       : 'run_command is disabled on this server.',
@@ -51,7 +51,7 @@ export function createServerBundle(config: AppConfig, undoDir?: string): ServerB
     registerFsTools(server, guard, undo);
     registerSearchTools(server, guard);
     registerExecTools(server, config, guard, shell);
-    registerMediaTools(server, config, guard, shell);
+    registerMediaTools(server, config, guard, shell, undo);
     registerMemoryTools(server, config, guard);
     registerProjectTools(server, config, guard, shell);
     return server;

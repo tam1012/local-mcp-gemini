@@ -5,6 +5,7 @@ import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
 import type { AppConfig } from '../config.js';
 import { AppError, type PathGuard, toErrorResult } from '../security.js';
+import type { UndoStore } from '../undo-store.js';
 import { resolveWindowsPowerShell, type ShellExecutor } from '../shell-pool.js';
 
 const MAX_IMAGE_BYTES = 5 * 1024 * 1024;
@@ -21,7 +22,8 @@ export function registerMediaTools(
   server: McpServer,
   config: AppConfig,
   guard: PathGuard,
-  shell: ShellExecutor
+  shell: ShellExecutor,
+  undo: UndoStore
 ): void {
   server.tool(
     'read_image',
@@ -65,6 +67,10 @@ export function registerMediaTools(
           const imgFmt = format === 'png' ? 'Png' : 'Jpeg';
           const lit = outPath.replace(/'/g, "''");
           const psScript = [
+            // Without DPI awareness Windows reports a scaled-down size and part of the screen is cut off
+            "Add-Type -Namespace Lmcp -Name Dpi -MemberDefinition '[DllImport(\"user32.dll\")] public static extern bool SetProcessDpiAwarenessContext(System.IntPtr v); [DllImport(\"user32.dll\")] public static extern bool SetProcessDPIAware();'",
+            'try { $aware = [Lmcp.Dpi]::SetProcessDpiAwarenessContext([IntPtr](-4)) } catch { $aware = $false }',
+            'if (-not $aware) { [void][Lmcp.Dpi]::SetProcessDPIAware() }',
             'Add-Type -AssemblyName System.Windows.Forms,System.Drawing',
             '$b = [System.Windows.Forms.SystemInformation]::VirtualScreen',
             '$bmp = New-Object System.Drawing.Bitmap $b.Width, $b.Height',
@@ -97,7 +103,10 @@ export function registerMediaTools(
         }
         if (save_path?.trim()) {
           const dest = await guard.resolveForWrite(save_path);
-          await copyFile(outPath, dest);
+          await undo.runExclusive(async () => {
+            await undo.captureBefore(dest, 'write_file');
+            await copyFile(outPath, dest);
+          });
         }
         return {
           content: [{ type: 'image', data: buf.toString('base64'), mimeType: format === 'png' ? 'image/png' : 'image/jpeg' }],

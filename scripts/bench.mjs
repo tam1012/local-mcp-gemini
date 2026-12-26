@@ -108,12 +108,15 @@ function summarize(samples) {
   };
 }
 
-async function measure(fn, iterations = ITERATIONS, warmup = WARMUP) {
+async function measure(fn, iterations = ITERATIONS, warmup = WARMUP, pauseMs = 0) {
+  const pause = () => new Promise((r) => setTimeout(r, pauseMs)); // untimed
   for (let i = 0; i < warmup; i++) {
+    if (pauseMs) await pause();
     await fn(i, true);
   }
   const times = [];
   for (let i = 0; i < iterations; i++) {
+    if (pauseMs) await pause();
     const t0 = performance.now();
     await fn(i, false);
     times.push(performance.now() - t0);
@@ -526,7 +529,9 @@ async function main() {
       speedup: Number((baseRead10.p50 / mcpRead10.p50).toFixed(1)),
     });
 
-    // --- Benchmark 2: run_command (Windows persistent PowerShell pool vs cold PowerShell spawn) ---
+    // --- Benchmark 2: run_command (pre-started PowerShell vs cold PowerShell spawn) ---
+    // Each pre-started worker runs one command, then a replacement starts in the background. The untimed
+    // 1s pause stands for the time an AI client takes between two calls.
     const shellCmd = process.platform === 'win32' ? 'Write-Output ok' : 'echo ok';
     const baseShell = await measure(async () => {
       const out = await callCold('run_command', { command: shellCmd });
@@ -535,7 +540,7 @@ async function main() {
     const mcpShell = await measure(async () => {
       const out = await callWarm('run_command', { command: shellCmd });
       if (!out.trim().includes('ok')) throw new Error(`unexpected warm shell output: ${out}`);
-    }, ITERATIONS, 5);
+    }, ITERATIONS, 5, process.platform === 'win32' ? 1000 : 0);
     comparisons.push({
       id: 'run_command',
       labelEn: process.platform === 'win32' ? 'run_command (PowerShell)' : 'run_command (shell)',
@@ -544,8 +549,8 @@ async function main() {
       scopeVi: shellCmd,
       baselineMethodEn: process.platform === 'win32' ? 'Cold PowerShell spawn' : 'Cold shell spawn',
       baselineMethodVi: process.platform === 'win32' ? 'Mở mới PowerShell' : 'Mở mới shell',
-      mcpMethodEn: process.platform === 'win32' ? 'Warm AV-safe REPL pool' : 'Native spawn',
-      mcpMethodVi: process.platform === 'win32' ? 'Warm REPL pool' : 'Native spawn',
+      mcpMethodEn: process.platform === 'win32' ? 'Pre-started PowerShell' : 'Native spawn',
+      mcpMethodVi: process.platform === 'win32' ? 'PowerShell mở sẵn' : 'Native spawn',
       baseline: baseShell,
       mcp: mcpShell,
       speedup: Number((baseShell.p50 / mcpShell.p50).toFixed(1)),

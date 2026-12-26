@@ -39,7 +39,7 @@ export function registerExecTools(
   // 1. run_command
   server.tool(
     'run_command',
-    `Execute a shell command on ${process.platform} (default shell: ${defaultShell}; default cwd: ${defaultCwd}). Uses a fast persistent PowerShell worker on Windows when enabled.`,
+    `Execute a shell command on ${process.platform} (default shell: ${defaultShell}; default cwd: ${defaultCwd}). Each command runs in its own process: variables, environment changes and cd do not carry over.`,
     {
       command: z.string().min(1).describe('Command to execute'),
       cwd: z.string().optional().describe(`Working directory (defaults to ${defaultCwd})`),

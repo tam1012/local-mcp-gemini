@@ -25,7 +25,7 @@ export function registerSearchTools(server: McpServer, guard: PathGuard): void {
           content: [
             {
               type: 'text',
-              text: JSON.stringify({ count: res.files.length, truncated: res.truncated, engine: res.engine, files: res.files }),
+              text: JSON.stringify({ count: res.files.length, truncated: res.truncated, timedOut: res.timedOut, engine: res.engine, files: res.files }),
             },
           ],
         };
@@ -39,7 +39,7 @@ export function registerSearchTools(server: McpServer, guard: PathGuard): void {
     'grep',
     'Fast full-text or regex search inside files powered by native ripgrep.',
     {
-      directory: z.string().describe('Root directory to search'),
+      directory: z.string().describe('Directory (or single file) to search'),
       pattern: z.string().min(1).describe('Text or regex pattern to match'),
       is_regex: z.boolean().optional().default(false),
       case_sensitive: z.boolean().optional().default(true),
@@ -70,7 +70,7 @@ export function registerSearchTools(server: McpServer, guard: PathGuard): void {
           content: [
             {
               type: 'text',
-              text: JSON.stringify({ count: res.matches.length, truncated: res.truncated, engine: res.engine, matches: res.matches }),
+              text: JSON.stringify({ count: res.matches.length, truncated: res.truncated, timedOut: res.timedOut, engine: res.engine, matches: res.matches }),
             },
           ],
         };

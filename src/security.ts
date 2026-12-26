@@ -12,6 +12,7 @@ export type ErrorCode =
   | 'DISABLED'
   | 'UNSUPPORTED'
   | 'COMMAND_FAILED'
+  | 'BACKUP_FAILED'
   | 'IO_ERROR';
 
 export class AppError extends Error {
@@ -101,6 +102,22 @@ export function isSecretFileName(absPath: string): boolean {
   return false;
 }
 
+/**
+ * True for a .git entry or anything inside it. Files there (config, hooks) can make Git run
+ * programs, so file tools must not change them. Handles Windows spellings such as ".git." and ".git::$DATA".
+ */
+export function isGitInternal(absPath: string): boolean {
+  return absPath
+    .split(/[\\/]/)
+    .some((seg) => seg.replace(/:.*$/, '').replace(/[. ]+$/, '').toLowerCase() === '.git');
+}
+
+function assertNotGitInternal(input: string, ...paths: string[]): void {
+  if (paths.some(isGitInternal)) {
+    throw new AppError('ACCESS_DENIED', `"${input}" is inside a .git folder, which file tools cannot modify`);
+  }
+}
+
 export class PathGuard {
   readonly roots: string[];
   readonly denied: string[];
@@ -162,6 +179,7 @@ export class PathGuard {
 
   async resolveForWrite(input: string): Promise<string> {
     const abs = this.resolve(input);
+    assertNotGitInternal(input, abs);
     let cur = abs;
     let hops = 0;
     while (true) {
@@ -170,6 +188,7 @@ export class PathGuard {
         if (!this.isAllowed(real)) {
           throw new AppError('ACCESS_DENIED', `Write target "${input}" resolves outside allowed paths`);
         }
+        assertNotGitInternal(input, real);
         return abs;
       } catch (err) {
         if (err instanceof AppError) throw err;
@@ -195,6 +214,7 @@ export class PathGuard {
     }
   }
 
+  /** Resolve an entry about to be deleted or moved, without following it if it is a link. */
   async resolveLinkLeaf(input: string): Promise<string> {
     const abs = this.resolve(input);
     if (this.isRoot(abs)) return abs;
@@ -202,7 +222,9 @@ export class PathGuard {
     if (!this.isAllowed(parentReal)) {
       throw new AppError('ACCESS_DENIED', `Parent of "${input}" is outside allowed paths`);
     }
-    return path.join(parentReal, path.basename(abs));
+    const leaf = path.join(parentReal, path.basename(abs));
+    assertNotGitInternal(input, abs, leaf, await realpath(leaf).catch(() => leaf));
+    return leaf;
   }
 
   async assertSubtreeSafe(rootPath: string): Promise<void> {
