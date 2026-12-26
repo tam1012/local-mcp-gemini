@@ -12,7 +12,7 @@
  *   disable-autostart  Remove Windows Task Scheduler logon task
  */
 import { spawn, spawnSync } from 'node:child_process';
-import { appendFileSync, createReadStream, existsSync, openSync, readFileSync, rmSync, statSync, watchFile, writeFileSync } from 'node:fs';
+import { appendFileSync, createReadStream, existsSync, openSync, readFileSync, renameSync, rmSync, statSync, watchFile, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -27,10 +27,23 @@ const TASK_NAME = 'LocalMcpGemini-AutoStart';
 const action = process.argv[2];
 const isBoot = process.argv.includes('--boot');
 
+const MAX_LOG_BYTES = 5 * 1024 * 1024;
+const MAX_BOOT_LOG_BYTES = 2 * 1024 * 1024;
+
+function rotateLogIfLarge(filePath, maxBytes) {
+  try {
+    if (existsSync(filePath) && statSync(filePath).size > maxBytes) {
+      const archived = filePath.endsWith('.log') ? filePath.replace(/\.log$/, '.old.log') : `${filePath}.old`;
+      renameSync(filePath, archived);
+    }
+  } catch { /* ignore if file is locked */ }
+}
+
 function log(msg) {
   console.log(msg);
   if (isBoot) {
     try {
+      rotateLogIfLarge(BOOT_LOG, MAX_BOOT_LOG_BYTES);
       appendFileSync(BOOT_LOG, `[${new Date().toISOString()}] ${msg}\n`, 'utf-8');
     } catch { /* ignore */ }
   }
@@ -105,6 +118,7 @@ function startServerOnly() {
     log('[ERROR] dist/cli.js not found. Run `npm run build` first.');
     return false;
   }
+  rotateLogIfLarge(LOG_FILE, MAX_LOG_BYTES);
   const fd = openSync(LOG_FILE, 'a');
   const child = spawn(process.execPath, [ENTRY, '--http'], {
     cwd: ROOT,

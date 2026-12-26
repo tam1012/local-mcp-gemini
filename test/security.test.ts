@@ -43,13 +43,25 @@ describe('PathGuard', () => {
     expect(() => guard.resolve('sub/.env.local')).toThrow(AppError);
     expect(() => guard.resolve('sub/.env.production')).toThrow(AppError);
     expect(() => guard.resolve('certs/server.pem')).toThrow(AppError);
+    expect(() => guard.resolve('certs/server.pem.')).toThrow(AppError);
     expect(() => guard.resolve('certs/private.key')).toThrow(AppError);
+    expect(() => guard.resolve('certs/private.key::$DATA')).toThrow(AppError);
+    expect(() => guard.resolve('sub/.env::$DATA')).toThrow(AppError);
     expect(() => guard.resolve('keys/id_rsa')).toThrow(AppError);
+    expect(() => guard.resolve('keys/id_rsa::$DATA')).toThrow(AppError);
     expect(() => guard.resolve('.env.example')).not.toThrow();
     expect(() => guard.resolve('sub/.env.sample')).not.toThrow();
 
     const optOutGuard = new PathGuard([root], [], false);
     expect(() => optOutGuard.resolve('sub/.env.local')).not.toThrow();
+  });
+
+  it('detects parent directories of explicitly denied paths', () => {
+    const deepDenied = path.join(root, 'parent', 'vault');
+    const guard = new PathGuard([root], [deepDenied], true);
+    expect(guard.containsDeniedEntry(path.join(root, 'parent'))).toBe(true);
+    expect(guard.containsDeniedEntry(root)).toBe(true);
+    expect(guard.containsDeniedEntry(path.join(root, 'parent2'))).toBe(false);
   });
 });
 

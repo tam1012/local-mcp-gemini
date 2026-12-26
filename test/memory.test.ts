@@ -63,9 +63,25 @@ describe('native cross-agent memory reader', () => {
     '`API_KEY`: Dummy123',
     'MCP_URL_API_KEY=Dummy123',
     'DB_PASSWORD="Dummy123"',
+    'password = "my Dummy123 pass"',
+    'Mật khẩu: "pass Dummy123 dài"',
+    'Key: AIzaSyDummy1234567890123456789012345678',
+    'Bot: 123456789:AAHdqTcvCH1vGWJxfSeofSAs0K5Dummy123',
+    'Tailscale: tskey-auth-k1234567890Dummy123',
+    'AWS: AKIAIOSFODNN7EXAMPLE',
     'https://host.example/mcp?key=Dummy123',
   ])('redacts %j', (note) => {
-    expect(sanitizeMemoryText(note)).not.toContain('Dummy123');
+    const cleaned = sanitizeMemoryText(note);
+    expect(cleaned).not.toContain('Dummy123');
+    expect(cleaned).not.toContain('AKIAIOSFODNN7EXAMPLE');
+  });
+
+  it('quarantines additional 2FA/TOTP/recovery code filenames', async () => {
+    const totpFile = path.join(path.dirname(safeNote), 'google-2fa.md');
+    writeFileSync(totpFile, 'codes: 123456\n');
+    const res = (await queryAgentMemory({ mode: 'Read', memoryPath: totpFile, homeDir: fakeHome })) as any[];
+    expect(res[0].status).toBe('quarantined');
+    expect(res[0].content).toBe('');
   });
 
   it('redacts spaced app passwords but keeps ordinary notes readable', () => {

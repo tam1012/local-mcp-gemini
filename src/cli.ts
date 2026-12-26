@@ -35,6 +35,9 @@ async function main(): Promise<void> {
   }
 
   const config = buildConfig(cli, process.env);
+  // Keep server auth keys out of process.env so child processes never inherit them
+  delete process.env.MCP_API_KEY;
+  delete process.env.MCP_URL_API_KEY;
   const bundle = createServerBundle(config);
 
   const shutdown = () => {

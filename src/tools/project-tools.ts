@@ -42,7 +42,30 @@ const GIT_SECRET_EXCLUDES = [
   ':!*.key',
   ':!*.p12',
   ':!*.pfx',
+  ':!**/id_rsa',
+  ':!**/id_ed25519',
+  ':!**/id_ecdsa',
 ];
+
+function buildGitExcludes(repoDir: string, guard: PathGuard, safeRelFile?: string): string[] {
+  const excludes: string[] = [];
+  if (guard.blockSecretFiles) {
+    const base = safeRelFile ? path.basename(safeRelFile).toLowerCase() : '';
+    const isSafeTemplate =
+      base === '.env.example' || base === '.env.sample' || base === '.env.template' || base === '.env.dist' || base === '.env.defaults';
+    for (const ex of GIT_SECRET_EXCLUDES) {
+      if (isSafeTemplate && (ex === ':!.env.*' || ex === ':!**/.env.*')) continue;
+      excludes.push(ex);
+    }
+  }
+  for (const denied of guard.denied) {
+    const rel = path.relative(repoDir, denied);
+    if (rel && !rel.startsWith('..') && !path.isAbsolute(rel)) {
+      excludes.push(`:!${rel.replace(/\\/g, '/')}`);
+    }
+  }
+  return excludes;
+}
 
 async function buildCompactTree(root: string, guard: PathGuard, maxDepth = 2, maxItems = 120): Promise<string[]> {
   const lines: string[] = [];
@@ -133,16 +156,22 @@ export function registerProjectTools(
           args = ['show', '--no-color', '--no-ext-diff', '--no-textconv'];
           if (stat_only) args.push('--stat');
           args.push(rev?.trim() || 'HEAD');
-          args.push('--', safeRelFile ?? '.', ...GIT_SECRET_EXCLUDES);
+          args.push('--', safeRelFile ?? '.', ...buildGitExcludes(repoDir, guard, safeRelFile));
         } else {
           // diff
           args = ['diff', '--no-color', '--no-ext-diff', '--no-textconv'];
           if (staged) args.push('--cached');
           if (stat_only) args.push('--stat');
-          args.push('--', safeRelFile ?? '.', ...GIT_SECRET_EXCLUDES);
+          args.push('--', safeRelFile ?? '.', ...buildGitExcludes(repoDir, guard, safeRelFile));
         }
 
         const res = await runGitReadOnly(shell, repoDir, args);
+        if (res.truncated) {
+          const output = res.stdout.trim();
+          return {
+            content: [{ type: 'text', text: `${output}\n... [git ${action} output truncated at 256KB; narrow with file= or stat_only=true]` }],
+          };
+        }
         if (res.exitCode !== 0) {
           throw new AppError('COMMAND_FAILED', `git ${action} failed: ${res.stderr.trim() || res.error || `exit ${res.exitCode}`}`);
         }
@@ -199,10 +228,10 @@ export function registerProjectTools(
               runGitReadOnly(shell, dir, ['status', '--short', '--branch'], 5_000, 32_768),
               runGitReadOnly(shell, dir, ['log', '-n', '5', '--oneline', '--decorate'], 5_000, 16_384),
             ]);
-            if (stRes.exitCode !== 0) return null;
+            if (stRes.exitCode !== 0 && !stRes.truncated) return null;
             return {
-              status: stRes.stdout.trim(),
-              recentCommits: logRes.exitCode === 0 ? logRes.stdout.trim().split('\n').filter(Boolean) : [],
+              status: stRes.stdout.trim() + (stRes.truncated ? '\n... (truncated)' : ''),
+              recentCommits: logRes.exitCode === 0 || logRes.truncated ? logRes.stdout.trim().split('\n').filter(Boolean) : [],
             };
           })(),
 

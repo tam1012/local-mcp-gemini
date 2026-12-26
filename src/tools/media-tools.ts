@@ -1,4 +1,4 @@
-import { copyFile, mkdtemp, readFile, rm, stat } from 'node:fs/promises';
+import { copyFile, mkdir, mkdtemp, readFile, rm, stat } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
@@ -105,6 +105,7 @@ export function registerMediaTools(
           const dest = await guard.resolveForWrite(save_path);
           await undo.runExclusive(async () => {
             await undo.captureBefore(dest, 'write_file');
+            await mkdir(path.dirname(dest), { recursive: true });
             await copyFile(outPath, dest);
           });
         }

@@ -23,6 +23,7 @@ export interface GrepOptions {
   maxResults: number;
   contextLines: number;
   includeIgnored?: boolean;
+  filesOnly?: boolean;
 }
 
 export interface GrepMatch {
@@ -44,6 +45,44 @@ const DEFAULT_EXCLUDES = [
   '!**/.venv/**',
   '!**/__pycache__/**',
 ];
+
+/**
+ * Secret-file excludes pushed to ripgrep so it never wastes I/O or result budget on blocked files.
+ * Safe templates (.env.example, .env.sample, .env.template, .env.dist, .env.defaults) stay visible.
+ */
+const SECRET_RG_EXCLUDES = [
+  '!**/.env',
+  '!**/*.env',
+  '!**/.env.local',
+  '!**/.env.prod*',
+  '!**/.env.dev*',
+  '!**/.env.test*',
+  '!**/.env.bak*',
+  '!**/.env.secret*',
+  '!**/*.pem',
+  '!**/*.key',
+  '!**/*.p12',
+  '!**/*.pfx',
+  '!**/id_rsa',
+  '!**/id_ed25519',
+  '!**/id_ecdsa',
+];
+
+function escapeRgGlob(p: string): string {
+  return p.replace(/\\/g, '/').replace(/[*?[\]{}!]/g, '[$&]');
+}
+
+function buildRipgrepGuardExcludes(dir: string, guard: PathGuard): string[] {
+  const out: string[] = [];
+  if (guard.blockSecretFiles) out.push(...SECRET_RG_EXCLUDES);
+  for (const denied of guard.denied) {
+    const rel = path.relative(dir, denied);
+    if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) continue;
+    const escaped = escapeRgGlob(rel);
+    out.push(`!${escaped}`, `!${escaped}/**`);
+  }
+  return out;
+}
 
 function hasRipgrep(): boolean {
   try {
@@ -175,26 +214,27 @@ export async function findFilesFast(
 
   if (hasRipgrep()) {
     const args = ['--files', '--color', 'never', '--max-depth', String(opts.maxDepth)];
+    if (process.platform === 'win32') args.push('--glob-case-insensitive');
     const pat = opts.pattern.trim();
     if (pat && pat !== '*' && pat !== '**/*') {
       args.push('--glob', pat.includes('/') || pat.includes('\\') ? pat : `**/${pat}`);
-      if (process.platform === 'win32') args.push('--glob-case-insensitive');
     }
     // Excludes go last: ripgrep lets the last matching glob win
     if (opts.includeIgnored) args.push('--no-ignore', '--hidden');
     else for (const ex of DEFAULT_EXCLUDES) args.push('--glob', ex);
+    for (const ex of buildRipgrepGuardExcludes(dir, guard)) args.push('--glob', ex);
     args.push('.');
 
-    // Request a bit over maxResults in case denied paths get filtered out
+    // Request a bit over maxResults in case any remaining denied paths get filtered out
     const { lines: raw, incomplete, timedOut } = await runRipgrepLines(args, dir, opts.maxResults + 25);
     const out: string[] = [];
     for (const rel of raw) {
       const abs = path.resolve(dir, rel);
       if (!guard.isAllowed(abs)) continue;
-      out.push(abs);
       if (out.length >= opts.maxResults) {
-        return { files: out, truncated: raw.length > opts.maxResults, engine: 'ripgrep' };
+        return { files: out, truncated: true, engine: 'ripgrep' };
       }
+      out.push(abs);
     }
     return { files: out, truncated: incomplete, ...(timedOut ? { timedOut } : {}), engine: 'ripgrep' };
   }
@@ -240,34 +280,45 @@ export async function findFilesFast(
 export async function grepFast(
   opts: GrepOptions,
   guard: PathGuard
-): Promise<{ matches: GrepMatch[]; truncated: boolean; timedOut?: boolean; engine: 'ripgrep' | 'js' }> {
+): Promise<{ matches: GrepMatch[]; files?: string[]; truncated: boolean; timedOut?: boolean; engine: 'ripgrep' | 'js' }> {
   const target = await guard.resolveExisting(opts.directory);
   // Accept a single file as well: search from its folder, limited to that file
   const singleFile = !(await stat(target)).isDirectory();
   const dir = singleFile ? path.dirname(target) : target;
 
   if (hasRipgrep()) {
-    const args = [
-      '--json',
-      '--max-depth',
-      String(opts.maxDepth),
-      '--max-filesize',
-      '5M',
-    ];
+    const args = opts.filesOnly
+      ? ['--files-with-matches', '--color', 'never', '--max-depth', String(opts.maxDepth), '--max-filesize', '5M']
+      : ['--json', '--max-depth', String(opts.maxDepth), '--max-filesize', '5M'];
     if (!opts.isRegex) args.push('--fixed-strings');
     if (!opts.caseSensitive) args.push('--ignore-case');
-    if (opts.contextLines > 0) args.push('-C', String(opts.contextLines));
+    if (!opts.filesOnly && opts.contextLines > 0) args.push('-C', String(opts.contextLines));
     if (!singleFile) {
+      if (process.platform === 'win32') args.push('--glob-case-insensitive');
       if (opts.filePattern?.trim()) {
         const fp = opts.filePattern.trim();
         args.push('--glob', fp.includes('/') || fp.includes('\\') ? fp : `**/${fp}`);
-        if (process.platform === 'win32') args.push('--glob-case-insensitive');
       }
       // Excludes go last: ripgrep lets the last matching glob win
       if (opts.includeIgnored) args.push('--no-ignore', '--hidden');
       else for (const ex of DEFAULT_EXCLUDES) args.push('--glob', ex);
+      for (const ex of buildRipgrepGuardExcludes(dir, guard)) args.push('--glob', ex);
     }
     args.push('--', opts.pattern, singleFile ? `./${path.basename(target)}` : '.');
+
+    if (opts.filesOnly) {
+      const { lines: raw, incomplete, timedOut } = await runRipgrepLines(args, dir, opts.maxResults + 25);
+      const files: string[] = [];
+      for (const rel of raw) {
+        const abs = path.resolve(dir, rel);
+        if (!guard.isAllowed(abs)) continue;
+        if (files.length >= opts.maxResults) {
+          return { matches: [], files, truncated: true, engine: 'ripgrep' };
+        }
+        files.push(abs);
+      }
+      return { matches: [], files, truncated: incomplete, ...(timedOut ? { timedOut } : {}), engine: 'ripgrep' };
+    }
 
     // Oversample JSON events to account for begin/end/context/summary events
     const eventCap = Math.max(200, opts.maxResults * (opts.contextLines * 2 + 4));
@@ -348,6 +399,7 @@ export async function grepFast(
     : null;
   const needle = opts.caseSensitive ? opts.pattern : opts.pattern.toLowerCase();
   const matches: GrepMatch[] = [];
+  const matchedFiles: string[] = [];
   let truncated = false;
 
   for (const file of found.files) {
@@ -366,6 +418,14 @@ export async function grepFast(
         ? matcher.test(line)
         : (opts.caseSensitive ? line : line.toLowerCase()).includes(needle);
       if (hit) {
+        if (opts.filesOnly) {
+          if (matchedFiles.length >= opts.maxResults) {
+            truncated = true;
+          } else {
+            matchedFiles.push(file);
+          }
+          break;
+        }
         const m: GrepMatch = {
           file,
           line: i + 1,
@@ -383,5 +443,7 @@ export async function grepFast(
       }
     }
   }
-  return { matches, truncated, engine: 'js' };
+  return opts.filesOnly
+    ? { matches: [], files: matchedFiles, truncated, engine: 'js' }
+    : { matches, truncated, engine: 'js' };
 }

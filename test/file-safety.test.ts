@@ -89,6 +89,12 @@ describe('file safety', () => {
       const res = await s.call('write_file', { path: p, content: 'x' });
       expect(res.text).toContain('ACCESS_DENIED');
     }
+    // edit_file must also be blocked from modifying anything inside .git
+    for (const p of ['repo/.git/config', 'repo/.GIT/config']) {
+      const res = await s.call('edit_file', { path: p, edits: [{ target: '[core]', replacement: '[core]\n\tpager = calc' }] });
+      expect(res.isError).toBe(true);
+      expect(res.text).toContain('ACCESS_DENIED');
+    }
     expect((await s.call('file_ops', { op: 'move', path: 'repo/.git', destination: 'repo/x' })).text).toContain('ACCESS_DENIED');
 
     // Even a config planted some other way must not run through git_inspect
@@ -97,5 +103,60 @@ describe('file safety', () => {
     put('repo/z.txt', 'two');
     expect((await s.call('git_inspect', { path: 'repo', action: 'diff' })).text).toContain('+two');
     expect(existsSync(at('repo/PWNED.txt'))).toBe(false);
+  });
+
+  it('returns truncated git_inspect output instead of failing on large diffs', async () => {
+    mkdirSync(at('big-repo'));
+    const git = (...args: string[]) => execFileSync('git', ['-C', at('big-repo'), '-c', 'user.name=t', '-c', 'user.email=t@example.com', ...args], { stdio: 'ignore' });
+    git('init');
+    put('big-repo/big.txt', 'start\n');
+    put('big-repo/.env.example', 'KEY=old\n');
+    git('add', '.');
+    git('commit', '-m', 'init');
+
+    // Over 256KB diff triggers output cap
+    put('big-repo/big.txt', Array.from({ length: 6000 }, (_, i) => `line-${i}-${'x'.repeat(50)}`).join('\n'));
+    const diff = await s.call('git_inspect', { path: 'big-repo', action: 'diff' });
+    expect(diff.isError).toBe(false);
+    expect(diff.text).toContain('truncated at 256KB');
+    expect(diff.text).toContain('line-0-');
+
+    // Explicit diff on .env.example template works
+    put('big-repo/.env.example', 'KEY=new\n');
+    const tplDiff = await s.call('git_inspect', { path: 'big-repo', action: 'diff', file: '.env.example' });
+    expect(tplDiff.isError).toBe(false);
+    expect(tplDiff.text).toContain('+KEY=new');
+  });
+
+  it('truncates read_file cleanly when content exceeds max_chars', async () => {
+    put('long.txt', 'A'.repeat(4000));
+    const res = await s.call('read_file', { path: 'long.txt', max_chars: 1000 });
+    expect(res.isError).toBe(false);
+    expect(res.text).toContain('truncated at 1000 of 4000 chars');
+    expect(res.text.startsWith('A'.repeat(1000))).toBe(true);
+  });
+
+  it('blocks moving or deleting a parent folder containing a denied path', async () => {
+    const guarded = await startTestServer();
+    try {
+      const deniedSub = path.join(guarded.root, 'parent', 'vault');
+      mkdirSync(deniedSub, { recursive: true });
+      writeFileSync(path.join(deniedSub, 'data.txt'), 'top-secret');
+      const srv2 = await startTestServer({ allowedRoots: [guarded.root], deniedPaths: [deniedSub] });
+      try {
+        const mv = await srv2.call('file_ops', { op: 'move', path: 'parent', destination: 'parent-moved' });
+        expect(mv.isError).toBe(true);
+        expect(mv.text).toContain('ACCESS_DENIED');
+
+        const del = await srv2.call('file_ops', { op: 'delete', path: 'parent' });
+        expect(del.isError).toBe(true);
+        expect(del.text).toContain('ACCESS_DENIED');
+        expect(existsSync(path.join(deniedSub, 'data.txt'))).toBe(true);
+      } finally {
+        await srv2.close();
+      }
+    } finally {
+      await guarded.close();
+    }
   });
 });

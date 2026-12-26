@@ -48,9 +48,10 @@ export function registerSearchTools(server: McpServer, guard: PathGuard): void {
       max_results: z.number().int().min(1).max(500).optional().default(100),
       context_lines: z.number().int().min(0).max(5).optional().default(0),
       include_ignored: z.boolean().optional().default(false),
+      files_only: z.boolean().optional().default(false).describe('Return only matching file paths (faster and more compact)'),
     },
     { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
-    async ({ directory, pattern, is_regex, case_sensitive, file_pattern, max_depth, max_results, context_lines, include_ignored }) => {
+    async ({ directory, pattern, is_regex, case_sensitive, file_pattern, max_depth, max_results, context_lines, include_ignored, files_only }) => {
       try {
         const res = await grepFast(
           {
@@ -63,14 +64,18 @@ export function registerSearchTools(server: McpServer, guard: PathGuard): void {
             maxResults: max_results,
             contextLines: context_lines,
             includeIgnored: include_ignored,
+            filesOnly: files_only,
           },
           guard
         );
+        const payload = files_only
+          ? { count: res.files?.length ?? 0, truncated: res.truncated, timedOut: res.timedOut, engine: res.engine, files: res.files ?? [] }
+          : { count: res.matches.length, truncated: res.truncated, timedOut: res.timedOut, engine: res.engine, matches: res.matches };
         return {
           content: [
             {
               type: 'text',
-              text: JSON.stringify({ count: res.matches.length, truncated: res.truncated, timedOut: res.timedOut, engine: res.engine, matches: res.matches }),
+              text: JSON.stringify(payload),
             },
           ],
         };

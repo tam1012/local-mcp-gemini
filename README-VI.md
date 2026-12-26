@@ -18,9 +18,19 @@ Máy chủ **Model Context Protocol (MCP)** hiệu năng cao viết thuần Type
 | **Xem Git chỉ-đọc (`git_inspect`)** | Xem `status`, `diff`, `log`, `branch`, `show` gắn nhãn chỉ-đọc (`readOnlyHint: true`), tự ẩn `.env` và không làm phiền xác nhận như chạy lệnh shell. |
 | **Đọc ghi chú đa agent native (tùy chọn)** | Tool `agent_memory` (chỉ đọc) quét song song ghi chú của Antigravity, Claude Code, ZCode, Codex, DSH ngay trong Node.js (~30–70 ms), tự động che mật khẩu/token và cách ly file 2FA. |
 
-### Có gì mới ở `v1.1.3`
+### Có gì mới ở `v1.1.4`
 
-**Nên cập nhật nếu bạn đang dùng bản cũ, nhất là khi mở ra Internet.**
+**Bản vá bảo mật & ổn định nối tiếp `v1.1.3` — khuyên cập nhật ngay cho mọi người dùng chạy qua tunnel.**
+
+- **Khép kín lỗ hổng `.git` ở `edit_file`:** `edit_file` nay chặn tuyệt đối mọi chỉnh sửa vào `.git` (kể cả qua symlink), đồng bộ với `write_file` và `file_ops`.
+- **Không rò khóa MCP ra lệnh shell:** `MCP_API_KEY` và `MCP_URL_API_KEY` bị gỡ khỏi môi trường tiến trình con nên `run_command` hay script bên ngoài không thể đọc được khóa truy cập server.
+- **Chặn lách `MCP_DENY_PATHS` & tên Windows:** `file_ops` từ chối di chuyển/xóa thư mục cha chứa đường dẫn bị cấm; bộ lọc file bí mật xử lý luôn biến thể Windows `::$DATA` và dấu chấm/cách cuối; `move` hỗ trợ luôn chuyển xuyên ổ đĩa (`EXDEV`).
+- **`git_inspect` & `project_overview` không còn lỗi khi diff lớn:** kết quả vượt 256 KB nay trả về phần đã đọc kèm cảnh báo cắt ngắn thay vì báo lỗi `COMMAND_FAILED`; đồng thời loại trừ cả khóa SSH (`id_rsa`, `id_ed25519`, `id_ecdsa`) và `MCP_DENY_PATHS`, vẫn cho xem diff `.env.example` khi chỉ định rõ.
+- **Che mật khẩu kỹ hơn & nhanh hơn ở `agent_memory`:** che trọn mật khẩu có dấu cách trong ngoặc kép (`password = "my secret pass"`), nhận diện thêm khóa Google/Gemini (`AIza...`), AWS (`AKIA...`), Tailscale (`tskey-...`), bot Telegram, mở rộng cách ly file `2fa`/`totp`/`recovery-codes`, và bỏ qua thư mục dự án không liên quan khi tìm kiếm theo dự án.
+- **Tối ưu tìm kiếm, chống tràn ngữ cảnh & vận hành:** đẩy danh sách chặn xuống thẳng `ripgrep` (tránh bị file bị cấm nuốt hết hạn mức kết quả), thêm `files_only` cho `grep`, thêm giới hạn mặc định `max_chars` (200K ký tự) cho `read_file`, gia cố callback nén `gzip` (level 3 nhanh hơn) + trả mã lỗi chuẩn `400`/`413`, tự tạo thư mục cha cho `screenshot(save_path)`, thêm mốc thời gian và xoay vòng `server.log` tự động.
+
+<details>
+<summary>Các thay đổi ở bản <code>v1.1.3</code></summary>
 
 - **Bảo mật:** một yêu cầu tới đường dẫn `//`, không cần mật khẩu, có thể làm sập server. Công cụ file không còn sửa được thư mục `.git` (trước đây có thể lợi dụng để chạy chương trình qua `git_inspect` dù đã tắt shell).
 - **Che mật khẩu trong `agent_memory`** nhận thêm `**Password:** x`, `Mật khẩu: x`, `DB_PASSWORD=x`, bảng Markdown và link có `?key=`. Đây chỉ là lớp che hỗ trợ: đừng lưu mật khẩu trong ghi chú.
@@ -28,6 +38,8 @@ Máy chủ **Model Context Protocol (MCP)** hiệu năng cao viết thuần Type
 - **An toàn dữ liệu:** các lần sửa song song vào một file không còn ghi đè nhau; thư mục bị xóa và file bị chép/di chuyển đè đều được sao lưu; không làm hỏng file không phải UTF-8.
 - **Xuống dòng kiểu Windows:** `edit_file` khớp được đoạn nhiều dòng trong file CRLF và giữ nguyên kiểu xuống dòng.
 - **Khác:** `gzip` áp dụng cho cả kết quả công cụ, `grep` nhận một file, tìm kiếm báo rõ khi bị cắt giữa chừng, ảnh chụp đủ màn hình khi Windows phóng to, tự khởi động chờ lâu hơn sau khi đăng nhập.
+
+</details>
 
 ### Kết quả đo thực tế trên Windows (`v1.1.2` — tự kiểm chứng được)
 

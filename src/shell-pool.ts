@@ -21,6 +21,16 @@ export interface ExecOptions {
 }
 
 const IS_WIN = process.platform === 'win32';
+const MCP_SECRET_ENV_RE = /^MCP_(?:API_KEY|URL_API_KEY|.*(?:KEY|TOKEN|SECRET|PASSWORD))/i;
+
+/** Strip server MCP auth secrets from environment inherited by child processes. */
+function buildChildEnv(): NodeJS.ProcessEnv {
+  const out: NodeJS.ProcessEnv = {};
+  for (const [k, v] of Object.entries(process.env)) {
+    if (v !== undefined && !MCP_SECRET_ENV_RE.test(k)) out[k] = v;
+  }
+  return out;
+}
 
 function killProcessTree(child: ChildProcess): void {
   if (child.pid === undefined || child.exitCode !== null) return;
@@ -108,6 +118,9 @@ function wrapPowerShell(command: string, sep: string): string {
 
 /** Collect output of a running child until it closes, enforcing the timeout and output cap. */
 function collectChild(child: ChildProcess, timeoutMs: number, maxOutputBytes: number): Promise<ExecResult> {
+  if (child.exitCode !== null || child.signalCode !== null) {
+    return Promise.resolve({ stdout: '', stderr: '', exitCode: child.exitCode, timedOut: false, truncated: false });
+  }
   return new Promise<ExecResult>((resolve) => {
     const outChunks: Buffer[] = [];
     const errChunks: Buffer[] = [];
@@ -117,6 +130,7 @@ function collectChild(child: ChildProcess, timeoutMs: number, maxOutputBytes: nu
     let truncated = false;
     let spawnErr: string | undefined;
     let settled = false;
+    let exitTimer: NodeJS.Timeout | undefined;
 
     const collect = (bufs: Buffer[], isOut: boolean) => (data: Buffer) => {
       if (settled) return;
@@ -145,6 +159,7 @@ function collectChild(child: ChildProcess, timeoutMs: number, maxOutputBytes: nu
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      if (exitTimer) clearTimeout(exitTimer);
       const killed = timedOut || truncated;
       resolve({
         stdout: Buffer.concat(outChunks).toString('utf-8').replace(/\r\n/g, '\n'),
@@ -163,7 +178,10 @@ function collectChild(child: ChildProcess, timeoutMs: number, maxOutputBytes: nu
     child.on('close', finish);
     // A background program started by the command can keep the pipes open long after the command
     // itself finished; don't wait for it.
-    child.on('exit', (code) => setTimeout(() => finish(code), 1_000).unref());
+    child.on('exit', (code) => {
+      exitTimer = setTimeout(() => finish(code), 1_000);
+      exitTimer.unref();
+    });
   });
 }
 
@@ -184,6 +202,7 @@ class WarmPowerShellWorker {
   constructor(exe: string) {
     this.child = spawn(exe, ['-NoLogo', '-NoProfile', '-Command', '-'], {
       stdio: ['pipe', 'pipe', 'pipe'],
+      env: buildChildEnv(),
       windowsHide: true,
     });
     this.setRef(false);
@@ -219,12 +238,18 @@ class WarmPowerShellWorker {
 
   /** Returns null when PowerShell never started the command (parse error / dead worker). */
   async run(command: string, cwd: string, timeoutMs: number, maxBytes: number): Promise<ExecResult | null> {
+    if (!this.isAlive) return null;
     this.setRef(true);
     const done = collectChild(this.child, timeoutMs, maxBytes + READY_MARK.length + RUN_MARK.length);
     const cwdLit = `'${cwd.replace(/'/g, "''")}'`;
-    this.child.stdin!.end(
-      `[Console]::Out.Write("${RUN_MARK}"); [Environment]::CurrentDirectory = ${cwdLit}; Set-Location -LiteralPath ([Environment]::CurrentDirectory); ${wrapPowerShell(command.trim(), ' ')}\r\n`
-    );
+    try {
+      this.child.stdin!.end(
+        `[Console]::Out.Write("${RUN_MARK}"); [Environment]::CurrentDirectory = ${cwdLit}; Set-Location -LiteralPath ([Environment]::CurrentDirectory); ${wrapPowerShell(command.trim(), ' ')}\r\n`
+      );
+    } catch {
+      this.dispose();
+      return null;
+    }
     const res = await done;
     const idx = res.stdout.indexOf(RUN_MARK);
     if (idx < 0) return res.timedOut || res.truncated ? res : null;
@@ -298,7 +323,13 @@ export class ShellExecutor {
       ];
     } else if (shell === 'pwsh') {
       file = IS_WIN ? 'pwsh.exe' : 'pwsh';
-      args = ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', command];
+      args = [
+        '-NoLogo',
+        '-NoProfile',
+        '-NonInteractive',
+        '-Command',
+        `${PS_PROLOGUE.join('; ')}; ${wrapPowerShell(command, '\n')}`,
+      ];
     } else if (shell === 'cmd') {
       file = process.env.ComSpec ?? 'cmd.exe';
       args = ['/d', '/s', '/c', `chcp 65001 >nul & ${command}`];
@@ -325,6 +356,7 @@ export class ShellExecutor {
       try {
         child = spawn(file, args, {
           cwd,
+          env: buildChildEnv(),
           stdio: ['ignore', 'pipe', 'pipe'],
           windowsHide: true,
           detached: !IS_WIN,

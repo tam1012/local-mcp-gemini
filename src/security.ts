@@ -94,7 +94,7 @@ const SAFE_TEMPLATE_NAMES = new Set([
 ]);
 
 export function isSecretFileName(absPath: string): boolean {
-  const base = path.basename(absPath).toLowerCase();
+  const base = path.basename(absPath).replace(/:.*$/, '').replace(/[. ]+$/, '').toLowerCase();
   if (!base || SAFE_TEMPLATE_NAMES.has(base)) return false;
   if (base === '.env' || base.startsWith('.env.') || base.endsWith('.env')) return true;
   if (base.endsWith('.pem') || base.endsWith('.key') || base.endsWith('.p12') || base.endsWith('.pfx')) return true;
@@ -152,6 +152,14 @@ export class PathGuard {
     return this.rootEntries.some((r) => k === r.key || k + SEP === r.prefix);
   }
 
+  /** True when any explicitly denied path (MCP_DENY_PATHS) lives inside `dirPath`. */
+  containsDeniedEntry(dirPath: string): boolean {
+    if (!this.denyEntries.length) return false;
+    const k = pathKey(dirPath);
+    const prefix = k.endsWith(SEP) ? k : k + SEP;
+    return this.denyEntries.some((e) => e.key.startsWith(prefix));
+  }
+
   resolve(input: string): string {
     const norm = normalizeUserPath(input);
     const abs = path.isAbsolute(norm) ? path.resolve(norm) : path.resolve(this.roots[0], norm);
@@ -174,6 +182,15 @@ export class PathGuard {
     if (this.isDenied(real)) {
       throw new AppError('ACCESS_DENIED', `Symlink target for "${input}" points to a blocked path`);
     }
+    return real;
+  }
+
+  /** Resolve an existing file that is about to be modified in place (e.g. edit_file). */
+  async resolveExistingForWrite(input: string): Promise<string> {
+    const abs = this.resolve(input);
+    assertNotGitInternal(input, abs);
+    const real = await this.resolveExisting(input);
+    assertNotGitInternal(input, real);
     return real;
   }
 
@@ -201,6 +218,7 @@ export class PathGuard {
           if (!this.isAllowed(target)) {
             throw new AppError('ACCESS_DENIED', `Dangling symlink "${input}" targets disallowed path`);
           }
+          assertNotGitInternal(input, target);
           if (++hops > 32) throw new AppError('INVALID_ARGUMENT', `Too many symlink hops for "${input}"`);
           cur = target;
           continue;

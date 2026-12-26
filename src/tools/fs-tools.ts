@@ -1,5 +1,5 @@
 import { isUtf8 } from 'node:buffer';
-import { appendFile, cp, lstat, mkdir, readdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
+import { appendFile, cp, lstat, mkdir, readdir, readFile, realpath, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
 import path from 'node:path';
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
@@ -149,14 +149,15 @@ export function registerFsTools(server: McpServer, guard: PathGuard, undo: UndoS
   // 3. read_file
   server.tool(
     'read_file',
-    'Read a UTF-8 text file (entire file or a line range start_line..end_line, 1-indexed).',
+    'Read a UTF-8 text file (entire file or a line range start_line..end_line, 1-indexed). Truncates very large reads at max_chars (default 200,000) to protect client context.',
     {
       path: z.string().describe('File path to read'),
       start_line: z.number().int().min(1).optional(),
       end_line: z.number().int().min(1).optional(),
+      max_chars: z.number().int().min(1000).max(2000000).optional().default(200000),
     },
     { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
-    async ({ path: fileInput, start_line, end_line }) => {
+    async ({ path: fileInput, start_line, end_line, max_chars }) => {
       try {
         const file = await guard.resolveExisting(fileInput);
         const st = await stat(file);
@@ -170,9 +171,21 @@ export function registerFsTools(server: McpServer, guard: PathGuard, undo: UndoS
         }
         if (start_line !== undefined || end_line !== undefined) {
           const sliced = sliceLines(buf, start_line, end_line);
-          return okText(`# ${file} (lines ${sliced.shown[0]}-${sliced.shown[1]} of ${sliced.totalLines})\n${sliced.text}`);
+          const header = `# ${file} (lines ${sliced.shown[0]}-${sliced.shown[1]} of ${sliced.totalLines})\n`;
+          if (sliced.text.length > max_chars) {
+            return okText(
+              `${header}${sliced.text.slice(0, max_chars)}\n... [truncated at ${max_chars} chars; request a narrower start_line..end_line or increase max_chars]`
+            );
+          }
+          return okText(`${header}${sliced.text}`);
         }
-        return okText(buf.toString('utf-8'));
+        const full = buf.toString('utf-8');
+        if (full.length > max_chars) {
+          return okText(
+            `${full.slice(0, max_chars)}\n... [truncated at ${max_chars} of ${full.length} chars; use start_line/end_line or increase max_chars]`
+          );
+        }
+        return okText(full);
       } catch (err) {
         return toErrorResult(err);
       }
@@ -259,7 +272,7 @@ export function registerFsTools(server: McpServer, guard: PathGuard, undo: UndoS
     { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
     async ({ path: fileInput, edits, allow_no_backup }) => undo.runExclusive(async () => {
       try {
-        const file = await guard.resolveExisting(fileInput);
+        const file = await guard.resolveExistingForWrite(fileInput);
         const buf = await readFile(file);
         if (!isUtf8(buf)) {
           throw new AppError('INVALID_ARGUMENT', `File is not UTF-8 text, editing it would corrupt it: ${file}`);
@@ -320,18 +333,19 @@ export function registerFsTools(server: McpServer, guard: PathGuard, undo: UndoS
       allow_no_backup: z.boolean().optional().default(false).describe('Continue even if no backup can be saved (over 50MB / 5000 items). Ask the user first.'),
     },
     { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
-    async ({ op, path: targetInput, destination, recursive, allow_no_backup }) => undo.runExclusive(async () => {
-      try {
-        if (op === 'exists') {
-          try {
-            const resolved = await guard.resolveExisting(targetInput);
-            return okJson({ exists: true, path: resolved });
-          } catch (err) {
-            if (err instanceof AppError && err.code === 'ACCESS_DENIED') throw err;
-            return okJson({ exists: false, path: guard.resolve(targetInput) });
+    async ({ op, path: targetInput, destination, recursive, allow_no_backup }) => {
+      // Read-only checks do not need to wait behind slow backups or copies
+      if (op === 'exists' || op === 'stat') {
+        try {
+          if (op === 'exists') {
+            try {
+              const resolved = await guard.resolveExisting(targetInput);
+              return okJson({ exists: true, path: resolved });
+            } catch (err) {
+              if (err instanceof AppError && err.code === 'ACCESS_DENIED') throw err;
+              return okJson({ exists: false, path: guard.resolve(targetInput) });
+            }
           }
-        }
-        if (op === 'stat') {
           const resolved = await guard.resolveExisting(targetInput);
           const info = await lstat(resolved);
           return okJson({
@@ -341,47 +355,75 @@ export function registerFsTools(server: McpServer, guard: PathGuard, undo: UndoS
             created: info.birthtime.toISOString(),
             modified: info.mtime.toISOString(),
           });
+        } catch (err) {
+          return toErrorResult(err);
         }
-        if (op === 'mkdir') {
-          const dir = await guard.resolveForWrite(targetInput);
-          await mkdir(dir, { recursive: true });
-          return okJson({ status: 'ok', path: dir });
-        }
-        if (op === 'delete') {
-          const target = await guard.resolveLinkLeaf(targetInput);
-          if (guard.isRoot(target)) {
-            throw new AppError('ACCESS_DENIED', 'Cannot delete an allowed root directory itself');
-          }
-          const backup = await undo.captureBefore(target, 'delete', { allowNoBackup: allow_no_backup });
-          await rm(target, { recursive, force: false });
-          return okJson({ status: 'ok', deleted: target, ...backupInfo(backup) });
-        }
-        if (!destination?.trim()) {
-          throw new AppError('INVALID_ARGUMENT', `destination is required for op="${op}"`);
-        }
-        if (op === 'copy') {
-          const src = await guard.resolveExisting(targetInput);
-          await guard.assertSubtreeSafe(src);
-          const dst = await guard.resolveForWrite(destination);
-          const overwritten = await backupExisting(dst, 'copy', allow_no_backup);
-          await mkdir(path.dirname(dst), { recursive: true });
-          await cp(src, dst, { recursive });
-          return okJson({ status: 'ok', from: src, to: dst, ...overwritten });
-        }
-        // move
-        const src = await guard.resolveLinkLeaf(targetInput);
-        if (guard.isRoot(src)) {
-          throw new AppError('ACCESS_DENIED', 'Cannot move an allowed root directory itself');
-        }
-        const dst = await guard.resolveForWrite(destination);
-        const overwritten = await backupExisting(dst, 'move', allow_no_backup);
-        await mkdir(path.dirname(dst), { recursive: true });
-        await rename(src, dst);
-        return okJson({ status: 'ok', from: src, to: dst, ...overwritten });
-      } catch (err) {
-        return toErrorResult(err);
       }
-    })
+
+      return undo.runExclusive(async () => {
+        try {
+          if (op === 'mkdir') {
+            const dir = await guard.resolveForWrite(targetInput);
+            await mkdir(dir, { recursive: true });
+            return okJson({ status: 'ok', path: dir });
+          }
+          if (op === 'delete') {
+            const target = await guard.resolveLinkLeaf(targetInput);
+            if (guard.isRoot(target)) {
+              throw new AppError('ACCESS_DENIED', 'Cannot delete an allowed root directory itself');
+            }
+            const targetStat = await lstat(target);
+            if (
+              !targetStat.isSymbolicLink() &&
+              (guard.containsDeniedEntry(target) || guard.containsDeniedEntry(await realpath(target).catch(() => target)))
+            ) {
+              throw new AppError('ACCESS_DENIED', `Cannot delete "${targetInput}" because it contains a blocked path`);
+            }
+            const backup = await undo.captureBefore(target, 'delete', { allowNoBackup: allow_no_backup });
+            await rm(target, { recursive, force: false });
+            return okJson({ status: 'ok', deleted: target, ...backupInfo(backup) });
+          }
+          if (!destination?.trim()) {
+            throw new AppError('INVALID_ARGUMENT', `destination is required for op="${op}"`);
+          }
+          if (op === 'copy') {
+            const src = await guard.resolveExisting(targetInput);
+            await guard.assertSubtreeSafe(src);
+            const dst = await guard.resolveForWrite(destination);
+            const overwritten = await backupExisting(dst, 'copy', allow_no_backup);
+            await mkdir(path.dirname(dst), { recursive: true });
+            await cp(src, dst, { recursive });
+            return okJson({ status: 'ok', from: src, to: dst, ...overwritten });
+          }
+          // move
+          const src = await guard.resolveLinkLeaf(targetInput);
+          if (guard.isRoot(src)) {
+            throw new AppError('ACCESS_DENIED', 'Cannot move an allowed root directory itself');
+          }
+          const srcStat = await lstat(src);
+          if (
+            !srcStat.isSymbolicLink() &&
+            (guard.containsDeniedEntry(src) || guard.containsDeniedEntry(await realpath(src).catch(() => src)))
+          ) {
+            throw new AppError('ACCESS_DENIED', `Cannot move "${targetInput}" because it contains a blocked path`);
+          }
+          const dst = await guard.resolveForWrite(destination);
+          const overwritten = await backupExisting(dst, 'move', allow_no_backup);
+          await mkdir(path.dirname(dst), { recursive: true });
+          try {
+            await rename(src, dst);
+          } catch (err) {
+            if ((err as NodeJS.ErrnoException)?.code !== 'EXDEV') throw err;
+            if (!srcStat.isSymbolicLink()) await guard.assertSubtreeSafe(src);
+            await cp(src, dst, { recursive: true, verbatimSymlinks: true });
+            await rm(src, { recursive: true, force: false });
+          }
+          return okJson({ status: 'ok', from: src, to: dst, ...overwritten });
+        } catch (err) {
+          return toErrorResult(err);
+        }
+      });
+    }
   );
 
   // 8. undo_edit (list & restore automatic pre-edit/pre-delete backups)

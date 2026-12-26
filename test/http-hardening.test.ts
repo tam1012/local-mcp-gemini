@@ -75,4 +75,14 @@ describe('HTTP hardening', () => {
     expect(plain.enc).toBeUndefined();
     expect(JSON.parse(plain.body).result.content[0].text).toBe(content);
   });
+
+  it('returns 400 Bad Request for malformed JSON body instead of 500', async () => {
+    const res = await fetch(`http://127.0.0.1:${s.port}/mcp`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', accept: 'application/json, text/event-stream' },
+      body: '{not-valid-json',
+    });
+    expect(res.status).toBe(400);
+    expect(((await res.json()) as any).error).toContain('Invalid JSON');
+  });
 });

@@ -10,6 +10,18 @@ import { createAuthChecker } from './security.js';
 
 const MAX_BODY_BYTES = 32 * 1024 * 1024;
 const KEEP_ALIVE_MS = 65_000;
+const GZIP_MIN_BYTES = 1024;
+const GZIP_LEVEL = 3;
+
+class HttpError extends Error {
+  constructor(public readonly status: number, message: string) {
+    super(message);
+  }
+}
+
+function logTs(): string {
+  return new Date().toISOString().replace(/\.\d{3}Z$/, 'Z');
+}
 
 export interface HttpRuntime {
   config: AppConfig;
@@ -32,33 +44,38 @@ function sendJson(res: ServerResponse, status: number, payload: unknown): void {
   res.end(raw);
 }
 
-const GZIP_MIN_BYTES = 1024;
-
 /**
  * Compress every JSON response (including the ones the MCP SDK writes) when the client accepts gzip.
  * Other content types, such as SSE streams, pass through untouched.
  */
-function enableGzip(req: IncomingMessage, res: ServerResponse): void {
-  if (!/\bgzip\b(?!\s*;\s*q=0(?:\.0+)?\s*(?:,|$))/i.test(String(req.headers['accept-encoding'] ?? ''))) return;
+function enableGzip(req: IncomingMessage, res: ServerResponse): { isPending: () => boolean } {
+  let pending = false;
+  if (!/\bgzip\b(?!\s*;\s*q=0(?:\.0+)?\s*(?:,|$))/i.test(String(req.headers['accept-encoding'] ?? ''))) {
+    return { isPending: () => false };
+  }
 
   const writeHead = res.writeHead.bind(res) as (...args: unknown[]) => ServerResponse;
   const write = res.write.bind(res) as (...args: unknown[]) => boolean;
   const end = res.end.bind(res) as (...args: unknown[]) => ServerResponse;
   const flushHeaders = res.flushHeaders.bind(res);
-  let held: { status: number; headers: Record<string, unknown>; chunks: Buffer[] } | undefined;
+  let held: { status: number; statusMessage?: string; headers: Record<string, unknown>; chunks: Buffer[] } | undefined;
 
   const hold = (chunk: unknown) => {
     if (typeof chunk === 'string' || chunk instanceof Uint8Array) held!.chunks.push(Buffer.from(chunk as string));
   };
 
   res.writeHead = ((status: number, ...rest: unknown[]) => {
-    const headers = rest[rest.length - 1];
-    const type =
-      headers && typeof headers === 'object' && !Array.isArray(headers)
-        ? Object.entries(headers).find(([k]) => k.toLowerCase() === 'content-type')?.[1]
+    const statusMessage = typeof rest[0] === 'string' ? rest[0] : undefined;
+    const rawHeaders = rest[rest.length - 1];
+    const headersObj =
+      rawHeaders && typeof rawHeaders === 'object' && !Array.isArray(rawHeaders)
+        ? (rawHeaders as Record<string, unknown>)
         : undefined;
+    const type =
+      (headersObj ? Object.entries(headersObj).find(([k]) => k.toLowerCase() === 'content-type')?.[1] : undefined) ??
+      res.getHeader('content-type');
     if (!String(type ?? '').startsWith('application/json')) return writeHead(status, ...rest);
-    held = { status, headers: { ...(headers as Record<string, unknown>) }, chunks: [] };
+    held = { status, statusMessage, headers: { ...(headersObj ?? {}) }, chunks: [] };
     return res;
   }) as typeof res.writeHead;
 
@@ -75,40 +92,60 @@ function enableGzip(req: IncomingMessage, res: ServerResponse): void {
   res.end = ((...args: unknown[]) => {
     if (!held) return end(...args);
     hold(args[0]);
-    const { status, headers, chunks } = held;
+    const { status, statusMessage, headers, chunks } = held;
     held = undefined;
     const raw = Buffer.concat(chunks);
+    const finishWrite = (body: Buffer) => {
+      if (res.destroyed || res.writableEnded || res.headersSent) return;
+      try {
+        if (statusMessage !== undefined) writeHead(status, statusMessage, headers);
+        else writeHead(status, headers);
+        end(body);
+      } catch {
+        // Socket may have closed while gzip was running on the threadpool
+      }
+    };
     if (raw.length < GZIP_MIN_BYTES) {
-      writeHead(status, headers);
-      return end(raw);
+      finishWrite(raw);
+      return res;
     }
-    gzip(raw, (err, packed) => {
+    pending = true;
+    gzip(raw, { level: GZIP_LEVEL }, (err, packed) => {
+      pending = false;
+      if (res.destroyed || res.writableEnded || res.headersSent) return;
       if (!err) {
         res.removeHeader('content-length');
         for (const k of Object.keys(headers)) if (k.toLowerCase() === 'content-length') delete headers[k];
         Object.assign(headers, { 'content-encoding': 'gzip', 'content-length': packed.length, vary: 'Accept-Encoding' });
       }
-      writeHead(status, headers);
-      end(err ? raw : packed);
+      finishWrite(err ? raw : packed);
     });
     return res;
   }) as typeof res.end;
+
+  return { isPending: () => pending || Boolean(held) };
 }
 
 function readJsonBody(req: IncomingMessage): Promise<unknown> {
   return new Promise((resolve, reject) => {
     const chunks: Buffer[] = [];
     let total = 0;
+    let settled = false;
     req.on('data', (chunk: Buffer) => {
+      if (settled) return;
       total += chunk.length;
       if (total > MAX_BODY_BYTES) {
-        req.destroy();
-        reject(new Error('Request body too large'));
+        settled = true;
+        chunks.length = 0;
+        req.pause();
+        reject(new HttpError(413, 'Request body too large'));
         return;
       }
       chunks.push(chunk);
     });
     req.on('end', () => {
+      if (settled) return;
+      settled = true;
       if (total === 0) {
         resolve(undefined);
         return;
@@ -116,10 +153,14 @@ function readJsonBody(req: IncomingMessage): Promise<unknown> {
       try {
         resolve(JSON.parse(Buffer.concat(chunks).toString('utf-8')));
       } catch (err) {
-        reject(err);
+        reject(new HttpError(400, `Invalid JSON body: ${(err as Error).message}`));
       }
     });
-    req.on('error', reject);
+    req.on('error', (err) => {
+      if (settled) return;
+      settled = true;
+      reject(err);
+    });
   });
 }
 
@@ -142,7 +183,7 @@ export function startHttpServer(runtime: HttpRuntime): Promise<Server> {
   const { config, createMcpServer } = runtime;
   const auth = createAuthChecker(config.apiKey, config.urlApiKey);
   const sessions = new Map<string, SessionRecord>();
-  const sseTransports = new Map<string, SSEServerTransport>();
+  const sseTransports = new Map<string, { transport: SSEServerTransport; server: McpServer }>();
 
   const closeSession = (id: string, reason: string) => {
     const rec = sessions.get(id);
@@ -150,7 +191,7 @@ export function startHttpServer(runtime: HttpRuntime): Promise<Server> {
     sessions.delete(id);
     rec.server.close().catch(() => {});
     if (config.logRequests) {
-      console.error(`[session] closed ${id.slice(0, 8)} (${reason})`);
+      console.error(`[${logTs()}] [session] closed ${id.slice(0, 8)} (${reason})`);
     }
   };
 
@@ -168,7 +209,7 @@ export function startHttpServer(runtime: HttpRuntime): Promise<Server> {
   const handle = async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
     const start = performance.now();
     setCors(res);
-    enableGzip(req, res);
+    const gz = enableGzip(req, res);
 
     const method = (req.method ?? 'GET').toUpperCase();
     const rawUrl = req.url ?? '/';
@@ -179,7 +220,7 @@ export function startHttpServer(runtime: HttpRuntime): Promise<Server> {
     if (config.logRequests) {
       res.on('finish', () => {
         console.error(
-          `[http] ${method} ${maskUrl(rawUrl)} -> ${res.statusCode} ${(performance.now() - start).toFixed(1)}ms${res.getHeader('content-encoding') === 'gzip' ? ' gzip' : ''}`
+          `[${logTs()}] [http] ${method} ${maskUrl(rawUrl)} -> ${res.statusCode} ${(performance.now() - start).toFixed(1)}ms${res.getHeader('content-encoding') === 'gzip' ? ' gzip' : ''}`
         );
       });
     }
@@ -212,9 +253,12 @@ export function startHttpServer(runtime: HttpRuntime): Promise<Server> {
       if (method === 'GET' && pathname === '/sse') {
         const transport = new SSEServerTransport('/messages', res);
         const mcp = createMcpServer();
-        transport.onclose = () => sseTransports.delete(transport.sessionId);
+        transport.onclose = () => {
+          sseTransports.delete(transport.sessionId);
+          mcp.close().catch(() => {});
+        };
         await mcp.connect(transport);
-        sseTransports.set(transport.sessionId, transport);
+        sseTransports.set(transport.sessionId, { transport, server: mcp });
         return;
       }
 
@@ -230,7 +274,7 @@ export function startHttpServer(runtime: HttpRuntime): Promise<Server> {
         const sseSid = parsedUrl.searchParams.get('sessionId') ?? (req.headers['mcp-session-id'] as string | undefined);
         const sse = sseSid ? sseTransports.get(sseSid) : undefined;
         if (sse) {
-          await sse.handlePostMessage(req, res, body);
+          await sse.transport.handlePostMessage(req, res, body);
           return;
         }
 
@@ -357,8 +401,13 @@ export function startHttpServer(runtime: HttpRuntime): Promise<Server> {
 
       sendJson(res, 404, { error: 'Not found' });
     } catch (err) {
-      if (!res.headersSent) {
-        sendJson(res, 500, { error: (err as Error).message || 'Internal server error' });
+      if (!res.headersSent && !res.writableEnded && !gz.isPending()) {
+        if (err instanceof HttpError) {
+          if (err.status === 413) res.setHeader('Connection', 'close');
+          sendJson(res, err.status, { error: err.message });
+        } else {
+          sendJson(res, 500, { error: (err as Error).message || 'Internal server error' });
+        }
       }
     }
   };
@@ -366,7 +415,7 @@ export function startHttpServer(runtime: HttpRuntime): Promise<Server> {
   // One bad request must never take the whole server down
   const server = createServer((req, res) => {
     handle(req, res).catch((err) => {
-      console.error(`[http] rejected malformed request: ${(err as Error).message}`);
+      console.error(`[${logTs()}] [http] rejected malformed request: ${(err as Error).message}`);
       if (res.headersSent) res.destroy();
       else sendJson(res, 400, { error: 'Bad request' });
     });
@@ -377,13 +426,17 @@ export function startHttpServer(runtime: HttpRuntime): Promise<Server> {
   server.on('close', () => {
     if (sweepTimer) clearInterval(sweepTimer);
     for (const id of [...sessions.keys()]) closeSession(id, 'shutdown');
+    for (const [id, rec] of [...sseTransports.entries()]) {
+      sseTransports.delete(id);
+      rec.server.close().catch(() => {});
+    }
   });
 
   return new Promise((resolve, reject) => {
     server.once('error', reject);
     server.listen(config.port, config.host, () => {
       const port = (server.address() as AddressInfo).port;
-      console.error(`[${SERVER_NAME} v${SERVER_VERSION}] listening on http://${config.host}:${port}/mcp`);
+      console.error(`[${logTs()}] [${SERVER_NAME} v${SERVER_VERSION}] listening on http://${config.host}:${port}/mcp`);
       console.error(`  roots: ${config.allowedRoots.join(', ')}`);
       console.error(
         `  auth: ${auth.enabled ? 'enabled' : 'disabled'} | shell: ${config.enableShell} (pool=${config.shellPoolSize}) | memory: ${config.enableAgentMemory} | json: ${config.jsonResponse} | stateless: ${config.stateless}`

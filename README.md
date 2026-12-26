@@ -16,9 +16,19 @@ A fast, clean-room **Model Context Protocol (MCP)** server written in TypeScript
 - **Automatic pre-edit/pre-delete backups (`undo_edit`):** Automatically snapshots files and folders (rolling 50-entry history outside your project repos, files or folders up to 50 MB each) before `write_file`, `edit_file`, `delete`, or a `copy`/`move` that overwrites, so mistakes can be reverted in one call. If a backup is impossible the change is refused unless `allow_no_backup=true`.
 - **Optional native cross-agent memory reader (`agent_memory`):** Pure async Node.js read-only lookup across local AI coding agent notes (Antigravity, Claude Code, ZCode, Codex, DSH) with automatic secret redaction and 2FA file quarantine (~30–70 ms vs ~1.4–2.0 s via external shell scripts).
 
-### What's new in `v1.1.3`
+### What's new in `v1.1.4`
 
-**Please update if you run an earlier version, especially behind a public tunnel.**
+**Security hardening & reliability release following `v1.1.3` — recommended for all users.**
+
+- **Closed `.git` bypass in `edit_file`:** `edit_file` now enforces `.git` write protection (including symlinks), matching `write_file` and `file_ops`.
+- **Scrubbed MCP auth keys from child processes:** `MCP_API_KEY` and `MCP_URL_API_KEY` are removed from child environments so `run_command` and spawned tools cannot inherit server secrets.
+- **Stronger sandbox & Windows path safety:** `file_ops` refuses moving or deleting a parent directory that contains an `MCP_DENY_PATHS` entry; secret-filename matching now handles Windows `::$DATA` ADS and trailing dot/space spellings; `move` falls back cleanly across drives (`EXDEV`).
+- **Large Git diffs no longer fail:** `git_inspect` and `project_overview` now return truncated output with a clear note instead of failing with `COMMAND_FAILED` when diffs exceed 256 KB; SSH keys and `MCP_DENY_PATHS` are excluded while explicit `.env.example` diffs work.
+- **Tighter & faster `agent_memory`:** fully redacts quoted passphrases containing spaces, catches Google/Gemini (`AIza...`), AWS (`AKIA...`), Tailscale (`tskey-...`), and Telegram bot tokens, quarantines additional `2fa`/`totp`/`recovery-codes` filenames, and skips unrelated project folders on scoped searches.
+- **Search, context & ops polish:** pushes secret/denied exclusions straight to `ripgrep` (preventing blocked files from starving results), adds `grep` `files_only` mode and a 200K-char `read_file` `max_chars` guard, hardens async `gzip` callbacks (fast level 3) with proper `400`/`413` HTTP errors, auto-creates parent dirs for `screenshot(save_path)`, and adds ISO timestamps + automatic `server.log` rotation.
+
+<details>
+<summary>Previous changes in <code>v1.1.3</code></summary>
 
 - **Security:** a request for the path `//`, sent without any key, could crash the server. File tools can no longer modify `.git` folders, which allowed running programs through `git_inspect` with the shell disabled.
 - **`agent_memory` redaction** now covers `**Password:** x`, `Mật khẩu: x`, `DB_PASSWORD=x`, Markdown tables, and `?key=` URLs. Redaction is best effort: do not keep secrets in notes.
@@ -26,6 +36,8 @@ A fast, clean-room **Model Context Protocol (MCP)** server written in TypeScript
 - **Data safety:** parallel edits to one file no longer overwrite each other; deleted folders and overwritten copy/move destinations are backed up; non-UTF-8 files are never corrupted.
 - **Windows line endings:** `edit_file` matches multi-line targets in CRLF files and keeps their line endings.
 - **Also fixed:** `gzip` now applies to tool responses, `grep` accepts a single file, searches report when they were cut short, screenshots cover the full screen on scaled displays, and auto-start waits longer after logon.
+
+</details>
 
 ### Reproducible Windows Benchmarks (`v1.1.2`)
 

@@ -27,6 +27,7 @@ export interface MemoryQueryOptions {
 }
 
 const QUARANTINED_FILES = new Set(['reference-2fa-google-secrets.md']);
+const QUARANTINED_NAME_RE = /(?:^|[-_.])(?:2fa|totp|recovery[-_]?codes?)(?:[-_.]|$)/i;
 
 const REDACTION_RULES: Array<[RegExp, string]> = [
   [/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g, '[REDACTED:PRIVATE_KEY]'],
@@ -44,21 +45,26 @@ const REDACTION_RULES: Array<[RegExp, string]> = [
   [/\bhttps?:\/\/[^\s"']*(?:webhook|hooks\.slack|discord(?:app)?\.com\/api\/webhooks)[^\s"']*/gi, '[REDACTED:WEBHOOK]'],
   [/(?<![\w-])(?:password|passwd|secret|token|credential|client[ _-]?secret)[ \t]*[:=][ \t]*[^\s]+/gi, '[REDACTED:CREDENTIAL]'],
   [/\b(?:sk|pk|ghp|gho|ghs|github_pat|xox[abprs])[-_][A-Za-z0-9_-]{8,}/g, '[REDACTED:API_KEY]'],
+  [/\bAIza[0-9A-Za-z_-]{35}\b/g, '[REDACTED:API_KEY]'],
+  [/\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/g, '[REDACTED:API_KEY]'],
+  [/\btskey-[a-z]+-[A-Za-z0-9_-]{12,}\b/g, '[REDACTED:API_KEY]'],
+  [/\b\d{8,10}:AA[A-Za-z0-9_-]{30,}\b/g, '[REDACTED:TOKEN]'],
 ];
 
 // Hand-written notes label secrets in many ways: **Password:** x, Mật khẩu (root): x, | pass | x |, DB_PASSWORD=x
 const DECOR = '[ \\t*_`"\'()\\[\\]]{0,6}';
+const AFTER_SEP = '[ \\t*_]{0,6}'; // keeps quotes attached to VALUE so quoted passphrases with spaces are fully redacted
 const PASSWORD_WORDS = 'password|passwd|passcode|passphrase|pwd|mật[ _-]?khẩu|mat[ _-]?khau';
 const TOKEN_WORDS = 'api[ _-]?key|secret[ _-]?key|client[ _-]?secret|access[ _-]?token|refresh[ _-]?token|secret|token|credential';
 const SHORT_WORDS = 'pass|mk|pin|otp'; // ambiguous, so matched as whole words only
 const WORD_START = '(?<![\\p{L}\\p{N}_-])';
-// Google app passwords are four groups of four letters
-const VALUE = '(?:[a-z]{4} [a-z]{4} [a-z]{4} [a-z]{4}(?![a-z])|[^\\s|]+)';
+// Quoted strings (including passphrases with spaces), Google app passwords (4×4 letters), or unquoted tokens
+const VALUE = '(?:"[^"\\n]{1,200}"|\'[^\'\\n]{1,200}\'|`[^`\\n]{1,200}`|[a-z]{4} [a-z]{4} [a-z]{4} [a-z]{4}(?![a-z])|[^\\s|]+)';
 const LABEL_RULES: RegExp[] = [
-  `${WORD_START}([\\p{L}\\p{N}_-]*(?:${PASSWORD_WORDS})[^\\n:=|]{0,30}[:=]${DECOR})${VALUE}`,
-  `${WORD_START}([\\p{L}\\p{N}_-]*(?:${TOKEN_WORDS})${DECOR}[:=]${DECOR})${VALUE}`,
-  `${WORD_START}((?:[\\p{L}\\p{N}]+[_-])*(?:${SHORT_WORDS})${DECOR}[:=]${DECOR})(?!\\d+(?:/\\d+|%))${VALUE}`,
-  `${WORD_START}((?:${PASSWORD_WORDS}|${SHORT_WORDS})${DECOR}[ \\t](?:là|is)[ \\t]${DECOR})(?=[^\\s|]*[\\d!@#$%^&])${VALUE}`,
+  `${WORD_START}([\\p{L}\\p{N}_-]*(?:${PASSWORD_WORDS})[^\\n:=|]{0,30}[:=]${AFTER_SEP})${VALUE}`,
+  `${WORD_START}([\\p{L}\\p{N}_-]*(?:${TOKEN_WORDS})${DECOR}[:=]${AFTER_SEP})${VALUE}`,
+  `${WORD_START}((?:[\\p{L}\\p{N}]+[_-])*(?:${SHORT_WORDS})${DECOR}[:=]${AFTER_SEP})(?!\\d+(?:/\\d+|%))${VALUE}`,
+  `${WORD_START}((?:${PASSWORD_WORDS}|${SHORT_WORDS})${DECOR}[ \\t](?:là|is)[ \\t]${AFTER_SEP})(?=(?:["'\`][^"'\`\\n]+["'\`]|[^\\s|]*[\\d!@#$%^&]))${VALUE}`,
   `(\\|${DECOR}(?:${PASSWORD_WORDS}|${TOKEN_WORDS}|${SHORT_WORDS})${DECOR}\\|[ \\t]*)[^|\\n]*[^|\\s]`,
   '([?&](?:key|api_?key|token|access_token|sig|signature)=)[^\\s&"\'`)]+',
 ].map((src) => new RegExp(src, 'giu'));
@@ -92,7 +98,8 @@ export function sanitizeMemoryText(text: string): string {
 }
 
 function isQuarantined(fileName: string): boolean {
-  return QUARANTINED_FILES.has(fileName.toLowerCase());
+  const low = fileName.toLowerCase();
+  return QUARANTINED_FILES.has(low) || QUARANTINED_NAME_RE.test(low);
 }
 
 function toPathSlug(input: string): string {
@@ -259,7 +266,8 @@ async function discoverScopes(
   stores: Set<string>,
   cwd: string,
   hint: string,
-  home: string
+  home: string,
+  onlyRelevant = false
 ): Promise<MemoryScope[]> {
   const roots = getRoots(home);
   const hints = buildHints(cwd, hint, home);
@@ -317,9 +325,10 @@ async function discoverScopes(
               dirs
                 .filter((d) => d.isDirectory() && !d.isSymbolicLink())
                 .map(async (d) => {
+                  const match = matchesSlug('antigravity', d.name);
+                  if (onlyRelevant && !match) return;
                   const full = path.join(projDir, d.name);
                   const files = await listMarkdownSafe(full, roots.antigravity);
-                  const match = matchesSlug('antigravity', d.name);
                   scopes.push({
                     store: 'antigravity',
                     scope: d.name,
@@ -346,11 +355,12 @@ async function discoverScopes(
             dirs
               .filter((d) => d.isDirectory() && !d.isSymbolicLink())
               .map(async (d) => {
+                const isGlobal = d.name.toLowerCase() === hints.globalClaudeSlug;
+                const match = !isGlobal && matchesSlug('claude', d.name);
+                if (onlyRelevant && !match && !isGlobal) return;
                 const memDir = path.join(roots.claude, d.name, 'memory');
                 if (!existsSync(memDir)) return;
                 const files = await listMarkdownSafe(memDir, roots.claude);
-                const isGlobal = d.name.toLowerCase() === hints.globalClaudeSlug;
-                const match = !isGlobal && matchesSlug('claude', d.name);
                 scopes.push({
                   store: 'claude',
                   scope: d.name,
@@ -376,11 +386,12 @@ async function discoverScopes(
             dirs
               .filter((d) => d.isDirectory() && !d.isSymbolicLink())
               .map(async (d) => {
+                const match = matchesSlug('zcode', d.name);
+                const isGlobal = d.name.toLowerCase().startsWith('default-');
+                if (onlyRelevant && !match && !isGlobal) return;
                 const memDir = path.join(roots.zcode, d.name, 'memory');
                 if (!existsSync(memDir)) return;
                 const files = await listMarkdownSafe(memDir, roots.zcode);
-                const match = matchesSlug('zcode', d.name);
-                const isGlobal = d.name.toLowerCase().startsWith('default-');
                 scopes.push({
                   store: 'zcode',
                   scope: d.name,
@@ -456,10 +467,11 @@ async function discoverScopes(
             dirs
               .filter((d) => d.isDirectory() && !d.isSymbolicLink())
               .map(async (d) => {
+                const match = matchesSlug('antigravity-legacy', d.name);
+                if (onlyRelevant && !match) return;
                 const artDir = path.join(roots.antigravityLegacy, d.name, 'artifacts');
                 if (!existsSync(artDir)) return;
                 const files = await listMarkdownSafe(artDir, roots.antigravityLegacy);
-                const match = matchesSlug('antigravity-legacy', d.name);
                 scopes.push({
                   store: 'antigravity-legacy',
                   scope: d.name,
@@ -566,7 +578,8 @@ export async function queryAgentMemory(opts: MemoryQueryOptions): Promise<unknow
       : allStores
   );
 
-  const scopes = await discoverScopes(storeSet, opts.cwd ?? '', opts.projectHint ?? '', home);
+  const onlyRelevant = opts.mode === 'Search' && !opts.all;
+  const scopes = await discoverScopes(storeSet, opts.cwd ?? '', opts.projectHint ?? '', home, onlyRelevant);
 
   if (opts.mode === 'Map') {
     const rows = scopes

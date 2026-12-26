@@ -117,4 +117,28 @@ describe.skipIf(process.platform !== 'win32')('Persistent Windows PowerShell poo
     expect(r.exitCode).toBe(0);
     expect(r.stdout.trim()).toBe('hello-cmd');
   });
+
+  it('strips MCP auth secrets from child process environments', async () => {
+    const prevApi = process.env.MCP_API_KEY;
+    const prevUrl = process.env.MCP_URL_API_KEY;
+    process.env.MCP_API_KEY = 'super-secret-bearer-key';
+    process.env.MCP_URL_API_KEY = 'super-secret-url-key';
+    const freshExec = new ShellExecutor(1);
+    freshExec.warmup();
+    try {
+      const rWarm = await freshExec.run('Write-Output "[$env:MCP_API_KEY|$env:MCP_URL_API_KEY]"', opts());
+      expect(rWarm.stdout.trim()).toBe('[|]');
+      const rCold = await freshExec.run(
+        'if defined MCP_API_KEY (echo LEAK_API) else (if defined MCP_URL_API_KEY (echo LEAK_URL) else (echo CLEAN))',
+        opts({ shell: 'cmd' })
+      );
+      expect(rCold.stdout.trim()).toBe('CLEAN');
+    } finally {
+      freshExec.dispose();
+      if (prevApi === undefined) delete process.env.MCP_API_KEY;
+      else process.env.MCP_API_KEY = prevApi;
+      if (prevUrl === undefined) delete process.env.MCP_URL_API_KEY;
+      else process.env.MCP_URL_API_KEY = prevUrl;
+    }
+  });
 });

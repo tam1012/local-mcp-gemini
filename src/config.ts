@@ -27,7 +27,7 @@ export interface AppConfig {
 }
 
 export const SERVER_NAME = 'local-mcp-gemini';
-export const SERVER_VERSION = '1.1.3';
+export const SERVER_VERSION = '1.1.4';
 
 export const HELP_TEXT = `local-mcp-gemini v${SERVER_VERSION} — Fast local MCP server
 
